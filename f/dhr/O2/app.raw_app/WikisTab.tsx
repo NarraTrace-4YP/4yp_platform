@@ -1,5 +1,16 @@
-import React from 'react'
-import { Build, GUIDANCES, STATUS_TEXT, formatDateTime, formatNumber, typeColour } from './shared'
+import React, { useEffect, useState } from 'react'
+import { backend } from './wmill'
+import {
+  Build,
+  CALL_STEPS,
+  GUIDANCES,
+  ModelCalls,
+  STATUS_TEXT,
+  errorMessage,
+  formatDateTime,
+  formatNumber,
+  typeColour,
+} from './shared'
 
 type Props = { builds: Build[] | null; build: Build | null; onChoose: (id: string) => void }
 
@@ -28,6 +39,7 @@ export default function WikisTab({ builds, build, onChoose }: Props) {
                 <th>Reviews</th>
                 <th className="num">Pages</th>
                 <th className="num">Links</th>
+                <th className="num">Model calls</th>
                 <th>Made</th>
               </tr>
             </thead>
@@ -55,6 +67,12 @@ export default function WikisTab({ builds, build, onChoose }: Props) {
                   </td>
                   <td className="num">{formatNumber(b.n_pages)}</td>
                   <td className="num">{formatNumber(b.n_links)}</td>
+                  <td className="num">
+                    {b.n_calls ? formatNumber(b.n_calls) : '—'}
+                    {b.n_failed_calls > 0 && (
+                      <div className="error small">{formatNumber(b.n_failed_calls)} not answered</div>
+                    )}
+                  </td>
                   <td>
                     {formatDateTime(b.created_at)}
                     <div className="muted small">{b.created_by}</div>
@@ -203,6 +221,8 @@ function BuildDetail({ build }: { build: Build }) {
         come from the start of this one.
       </p>
 
+      <ModelCallHistory build={build} />
+
       <h3>Deleting this wiki</h3>
       <p className="small">
         To delete it completely (WeKnora’s knowledge base, its pages and knowledge graph, the
@@ -226,5 +246,149 @@ function BuildDetail({ build }: { build: Build }) {
         )}
       </details>
     </section>
+  )
+}
+
+function formatSeconds(s: number | null | undefined): string {
+  if (s === null || s === undefined) return '—'
+  if (s < 60) return `${s.toFixed(1)} s`
+  if (s < 3600) return `${Math.round(s / 60)} min`
+  return `${(s / 3600).toFixed(1)} h`
+}
+
+const CALL_STATUS: Record<string, { text: string; cls: string }> = {
+  ok: { text: 'answered', cls: 'status-built' },
+  error: { text: 'failed', cls: 'status-failed' },
+  timeout: { text: 'timed out', cls: 'status-building' },
+}
+const FIRST_ROWS = 50
+
+// Every model call the build made (29 Nov 2026): totals per wiki step, then the calls.
+function ModelCallHistory({ build }: { build: Build }) {
+  const [calls, setCalls] = useState<ModelCalls | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [showAll, setShowAll] = useState(false)
+  useEffect(() => {
+    setCalls(null)
+    setError(null)
+    setShowAll(false)
+    let current = true
+    backend
+      .model_calls({ instance_id: build.instance_id })
+      .then((c: ModelCalls) => current && setCalls(c))
+      .catch((e: unknown) => current && setError(errorMessage(e)))
+    return () => {
+      current = false
+    }
+  }, [build.instance_id, build.n_calls])
+
+  return (
+    <>
+      <h3>Model calls</h3>
+      {error && <p className="error">Couldn’t load the model calls: {error}</p>}
+      {!error && !calls && <p className="muted small">Loading…</p>}
+      {calls && calls.calls === 0 && (
+        <p className="small">
+          None recorded yet. Calls are copied in at every check while the build runs. For a
+          build from before 29 Nov 2026, {build.created_by} can fetch them by running{' '}
+          <code>f/dhr/O2/model_calls</code> in Windmill with <code>{build.instance_id}</code>.
+        </p>
+      )}
+      {calls && calls.calls > 0 && (
+        <>
+          <p className="small">
+            {formatNumber(calls.calls)} calls
+            {calls.failed > 0 && (
+              <span className="error"> ({formatNumber(calls.failed)} not answered)</span>
+            )}{' '}
+            · {formatNumber(calls.prompt_tokens)} tokens in, {formatNumber(calls.completion_tokens)}{' '}
+            out · {formatDateTime(calls.first)} to {formatDateTime(calls.last)}
+          </p>
+          {calls.matched.some((m) => m !== 'tag') && (
+            <p className="note small">
+              This build is from before calls were tagged, so its calls were matched by who
+              ran it, its model and when it ran.
+              {calls.matched.includes('time-shared') &&
+                ' Another build of theirs on the same model ran at the same time, so some of these calls may be that build’s.'}
+            </p>
+          )}
+          <div className="table-wrap">
+            <table className="table">
+              <thead>
+                <tr>
+                  <th>Wiki step</th>
+                  <th className="num">Calls</th>
+                  <th className="num">Not answered</th>
+                  <th className="num">Tokens in</th>
+                  <th className="num">Tokens out</th>
+                  <th className="num">Time (total)</th>
+                </tr>
+              </thead>
+              <tbody>
+                {calls.steps.map((s) => (
+                  <tr key={s.purpose}>
+                    <td>{CALL_STEPS[s.purpose] ?? s.purpose}</td>
+                    <td className="num">{formatNumber(s.calls)}</td>
+                    <td className="num">{s.failed ? formatNumber(s.failed) : '—'}</td>
+                    <td className="num">{formatNumber(s.prompt_tokens)}</td>
+                    <td className="num">{formatNumber(s.completion_tokens)}</td>
+                    <td className="num">{formatSeconds(s.seconds)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <p className="muted small">
+            Time includes waiting: for a GPU, and behind other calls the model was already
+            answering.
+          </p>
+
+          <details className="instructions">
+            <summary>
+              The calls, newest first
+              {calls.shown < calls.calls && ` (the latest ${formatNumber(calls.shown)})`}
+            </summary>
+            <div className="table-wrap">
+              <table className="table">
+                <thead>
+                  <tr>
+                    <th>Sent</th>
+                    <th>Wiki step</th>
+                    <th>Outcome</th>
+                    <th className="num">Tokens in</th>
+                    <th className="num">Tokens out</th>
+                    <th className="num">Time</th>
+                    <th>Model job</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(showAll ? calls.latest : calls.latest.slice(0, FIRST_ROWS)).map((c) => (
+                    <tr key={c.id}>
+                      <td className="small">{formatDateTime(c.at)}</td>
+                      <td className="small">{CALL_STEPS[c.purpose] ?? c.purpose}</td>
+                      <td>
+                        <span className={`status ${CALL_STATUS[c.status]?.cls ?? ''}`}>
+                          {CALL_STATUS[c.status]?.text ?? c.status}
+                        </span>
+                        {c.failure && <div className="error small">{c.failure}</div>}
+                      </td>
+                      <td className="num">{formatNumber(c.prompt_tokens)}</td>
+                      <td className="num">{formatNumber(c.completion_tokens)}</td>
+                      <td className="num">{formatSeconds(c.seconds)}</td>
+                      <td className="mono small">{c.run_id ?? '—'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            {!showAll && calls.latest.length > FIRST_ROWS && (
+              <button className="link-button" onClick={() => setShowAll(true)}>
+                Show all {formatNumber(calls.latest.length)}
+              </button>
+            )}
+          </details>
+        </>
+      )}
+    </>
   )
 }

@@ -618,3 +618,123 @@ def test_start_replaces_a_job_that_has_stopped_and_reports_one_that_failed(setup
     assert seen["last_failure"] == "GPUs can't talk" and seen["run_id"] is None
     assert client.get("/status", headers={"Authorization": "Bearer nope"}).status_code == 401
     assert client.post("/start?model=llama", headers=headers).status_code == 404
+
+
+# --- the call history of each wiki build (29 Nov 2026) ---------------------------------
+
+
+def calls(client, token="tok-ks", **params):
+    reply = client.get("/calls", params=params, headers={"Authorization": f"Bearer {token}"})
+    assert reply.status_code == 200, reply.text
+    return reply.json()["data"]
+
+
+def test_every_call_is_recorded_with_its_build_and_step(setup):
+    """WeKnora sends X-NarraTrace-Build from the person's model entry while their build runs."""
+    client, _, _ = setup
+    build = {"X-NarraTrace-Build": "wiki-20261129-1"}
+    page = "<page_metadata>\n  <slug>agency/cps</slug>\n</page_metadata>\nWrite the page."
+    folders = "You are organizing a wiki knowledge base into a navigation directory. Assign..."
+    for content in (page, folders):
+        reply = client.post(
+            "/v1/chat/completions",
+            json={"model": MODEL, "messages": [{"role": "user", "content": content}]},
+            headers={"Authorization": "Bearer tok-ks", **build},
+        )
+        assert reply.status_code == 200, reply.text
+    assert chat(client).status_code == 200  # no build: llm_chat, a question in WeKnora...
+    reply = chat(client, messages=[{"role": "user", "content": "TOO LONG"}])  # fails
+    assert reply.status_code == 400
+
+    mine = calls(client)
+    assert [c["purpose"] for c in mine] == ["page_write", "folders", "other", "other"]
+    assert [c["status"] for c in mine] == ["ok", "ok", "ok", "error"]
+    assert "prompt too long" in mine[-1]["error"] and mine[-1]["completion_tokens"] == 0
+    assert len({c["id"] for c in mine}) == 4
+    first = mine[0]
+    assert first["build"] == "wiki-20261129-1" and first["model"] == MODEL
+    assert first["prompt_tokens"] == 7 and first["completion_tokens"] == 3
+    assert first["run_id"].startswith("gw-") and first["seconds"] >= 0
+
+    assert [c["purpose"] for c in calls(client, build="wiki-20261129-1")] == [
+        "page_write",
+        "folders",
+    ]
+    assert calls(client, model="default") == mine  # "default" means the default model
+    assert calls(client, token="tok-rowan") == []  # only ever your own calls
+    later = calls(client, since=first["at"] + 3600)
+    assert later == []
+    # /usage still counts answered calls only.
+    headers = {"Authorization": "Bearer tok-ks"}
+    assert client.get("/usage", headers=headers).json()["calls"] == 3
+
+
+def test_our_own_code_names_its_step_and_a_timeout_is_recorded(setup):
+    client, _, gateway = setup
+    reply = client.post(
+        "/v1/chat/completions",
+        json={"model": MODEL, "messages": [{"role": "user", "content": "translate"}]},
+        headers={
+            "Authorization": "Bearer tok-ks",
+            "X-NarraTrace-Build": "b1",
+            "X-NarraTrace-Purpose": "folder_translation",
+        },
+    )
+    assert reply.status_code == 200
+    gateway.settings.timeout_seconds = 0.3
+    setup[1]["ks0610"].paused = True  # the job doesn't answer: waiting for a GPU
+    reply = client.post(
+        "/v1/chat/completions",
+        json={"model": MODEL, "messages": [{"role": "user", "content": "hello"}]},
+        headers={"Authorization": "Bearer tok-ks", "X-NarraTrace-Build": "b1"},
+    )
+    assert reply.status_code == 504
+    first, second = calls(client, build="b1")
+    assert first["purpose"] == "folder_translation" and first["status"] == "ok"
+    assert second["status"] == "timeout" and "GPU" in second["error"]
+    assert second["purpose"] == "other" and second["prompt_tokens"] == 0
+
+
+def test_calls_recorded_before_the_history_existed_still_come_back(setup):
+    client, _, gateway = setup
+    gateway.data.mkdir(parents=True, exist_ok=True)
+    old = {
+        "at": 1764000000,
+        "user": "ks0610",
+        "model": MODEL,
+        "kind": "chat",
+        "run_id": "gw-1",
+        "seconds": 4.2,
+        "prompt_tokens": 900,
+        "completion_tokens": 120,
+    }
+    (gateway.data / "usage.jsonl").write_text(json.dumps(old) + "\n", encoding="utf-8")
+    (got,) = calls(client)
+    assert got["status"] == "ok" and got["purpose"] == "unknown" and got["build"] is None
+    assert got["id"].startswith("u") and got["prompt_tokens"] == 900
+    assert calls(client)[0]["id"] == got["id"]  # the same id every time
+
+
+def test_each_weknora_step_is_recognised_from_its_prompt():
+    from gateway.purposes import DESCRIPTIONS, STEPS, purpose
+
+    def body(system, user="..."):
+        return {
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]
+        }
+
+    for name, _, phrase in STEPS:
+        assert purpose(body(f"Intro. {phrase} more text")) == name, name
+        assert name in DESCRIPTIONS
+    # WeKnora's candidate prompt also says "entities AND key concepts": candidates, not extraction.
+    candidate = (
+        "You are a knowledge extraction system. Analyze the following document and list all"
+        " significant entities AND key concepts as a lightweight candidate set."
+    )
+    assert purpose(body(candidate)) == "candidates"
+    assert purpose(body("hello")) == "other"
+    assert purpose(body("hello"), given="folder_translation") == "folder_translation"
+    parts = {
+        "messages": [{"role": "user", "content": [{"type": "text", "text": "<page_metadata>"}]}]
+    }
+    assert purpose(parts) == "page_write"

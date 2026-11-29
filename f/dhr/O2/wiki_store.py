@@ -31,6 +31,103 @@ def flow_job_id() -> str | None:
     )
 
 
+UNFINISHED = ("created", "uploading", "building")
+
+
+def entry_lock(conn, user: str) -> None:
+    """Holds `user`'s WeKnora-entry lock until the current transaction ends (call it inside
+    `with conn.transaction():`), so two of their builds can't switch their one WeKnora
+    entry to different models at once (f/dhr/weknora.py model_entry)."""
+    conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"weknora-entry:{user}",))
+
+
+def release_build(wk, build: dict) -> bool:
+    """Takes a finished (or failed, or deleted) build's stamp off its WeKnora model entry, so
+    later calls through the entry aren't recorded against it (f/dhr/weknora.py
+    release_entry). Never raises: a stamp left behind only mislabels later calls."""
+    entry_id = ((build.get("settings") or {}) if isinstance(build, dict) else {}).get(
+        "weknora_model_id"
+    )
+    try:
+        return wk.release_entry(entry_id, build["instance_id"])
+    except Exception as error:  # noqa: BLE001
+        print(f"Couldn't take the build's stamp off its WeKnora entry: {error}", flush=True)
+        return False
+
+
+def save_calls(conn, instance_id: str, calls: list[dict], matched: str = "tag") -> int:
+    """Copies the gateway's records of a build's model calls (f/dhr/llm.py calls) into
+    wiki.model_calls; ones already there are skipped. Returns how many were new."""
+    new = 0
+    for c in calls:
+        row = conn.execute(
+            "INSERT INTO wiki.model_calls (instance_id, call_id, at, model, purpose, status,"
+            " error, seconds, prompt_tokens, completion_tokens, run_id, matched)"
+            " VALUES (%s, %s, to_timestamp(%s), %s, %s, %s, %s, %s, %s, %s, %s, %s)"
+            " ON CONFLICT DO NOTHING RETURNING 1",
+            (
+                instance_id,
+                c["id"],
+                c.get("at") or 0,
+                c.get("model"),
+                c.get("purpose"),
+                c.get("status") or "ok",
+                c.get("error"),
+                c.get("seconds"),
+                int(c.get("prompt_tokens") or 0),
+                int(c.get("completion_tokens") or 0),
+                c.get("run_id"),
+                matched,
+            ),
+        ).fetchone()
+        new += bool(row)
+    return new
+
+
+def calls_summary(conn, instance_id: str) -> dict:
+    """A build's model calls in short: totals, and per wiki step."""
+    rows = conn.execute(
+        "SELECT coalesce(purpose, 'unknown'), count(*),"
+        " count(*) FILTER (WHERE status <> 'ok'), sum(prompt_tokens), sum(completion_tokens),"
+        " round(sum(seconds)::numeric, 1), min(at), max(at)"
+        " FROM wiki.model_calls WHERE instance_id = %s GROUP BY 1 ORDER BY 2 DESC",
+        (instance_id,),
+    ).fetchall()
+    steps = [
+        {
+            "purpose": r[0],
+            "calls": r[1],
+            "failed": r[2],
+            "prompt_tokens": int(r[3] or 0),
+            "completion_tokens": int(r[4] or 0),
+            "seconds": float(r[5] or 0),
+        }
+        for r in rows
+    ]
+    first = min((r[6] for r in rows), default=None)
+    last = max((r[7] for r in rows), default=None)
+    return {
+        "calls": sum(s["calls"] for s in steps),
+        "failed": sum(s["failed"] for s in steps),
+        "prompt_tokens": sum(s["prompt_tokens"] for s in steps),
+        "completion_tokens": sum(s["completion_tokens"] for s in steps),
+        "first": first.isoformat() if first else None,
+        "last": last.isoformat() if last else None,
+        "steps": steps,
+    }
+
+
+def builds_in_use(conn, user: str, entry_id: str) -> dict[str, str]:
+    """{instance_id: model} of `user`'s unfinished builds through WeKnora entry `entry_id`
+    (one build at a time per person: f/dhr/weknora.py model_entry)."""
+    rows = conn.execute(
+        "SELECT instance_id, model FROM wiki.instances WHERE created_by = %s"
+        " AND status = ANY(%s) AND settings->>'weknora_model_id' = %s",
+        (user, list(UNFINISHED), entry_id),
+    ).fetchall()
+    return {r[0]: r[1] for r in rows}
+
+
 def set_status(
     conn, instance_id: str, status: str, note: str | None = None, finished: bool = False
 ):

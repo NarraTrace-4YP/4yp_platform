@@ -121,6 +121,20 @@ def gateway_refresh(model: str = MODEL) -> dict:
     return _gateway("get", "/status", {"model": model, "refresh": "true"})
 
 
+def calls(
+    build: str | None = None,
+    model: str | None = None,
+    since: float | None = None,
+    until: float | None = None,
+) -> list[dict]:
+    """Your own model calls, oldest first (the gateway's GET /calls): at, id, model, build,
+    purpose, status, error, seconds, prompt_tokens, completion_tokens, run_id. build: one
+    wiki build's (tagged by WeKnora, 29 Nov 2026 on); model/since/until: a key and Unix
+    times. Raises if the gateway can't be asked."""
+    params = {"build": build, "model": model, "since": since, "until": until, "limit": 50000}
+    return _gateway("get", "/calls", {k: v for k, v in params.items() if v is not None})["data"]
+
+
 def _gateway(method: str, path: str, params: dict | None = None) -> dict:
     import httpx
 

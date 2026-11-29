@@ -26,6 +26,11 @@ the files read and finished, WeKnora's follow-up jobs left, the wiki's queue, th
 far and what the model is doing (from the LLM gateway), the whole run's progress bar, and
 the same line in the O2 app.
 
+Model call history (29 Nov 2026): for the build's creator, each check also copies the
+build's model calls from the LLM gateway into wiki.model_calls (one row per call: when, the
+wiki step, tokens, seconds, outcome); the result's "model_calls" has the totals. When the
+build is finished, its stamp is taken off its creator's WeKnora entry (f/dhr/weknora.py).
+
 For a build with the knowledge graph on, it also copies the graph from WeKnora's graph
 database into wiki.kg_nodes / wiki.kg_relations (f/dhr/O2/kgraph.py) for the O2 app. If the
 graph database can't be read, the check says so in its result and carries on.
@@ -38,12 +43,21 @@ nothing queued, builder idle) on `quiet_needed` checks in a row, then marks the 
 from __future__ import annotations
 
 from ...db import apply_migrations, connect
+from ...llm import calls as llm_calls
 from ...llm import describe_gateway, gateway_status
 from ...weknora import WeKnora
 from ..folders import ask_model, english_folders, model_is_up
 from ..kgraph import copy_graph
 from ..progress import FINISHED, build_progress, report
-from ..wiki_store import get_instance, runner, save_wiki, set_status
+from ..wiki_store import (
+    calls_summary,
+    get_instance,
+    release_build,
+    runner,
+    save_calls,
+    save_wiki,
+    set_status,
+)
 
 
 def main(instance_id: str, quiet_before: int = 0, quiet_needed: int = 2):
@@ -88,7 +102,9 @@ def main(instance_id: str, quiet_before: int = 0, quiet_needed: int = 2):
         if build["created_by"] == runner() and model_is_up(gateway):
             try:
                 folders = english_folders(
-                    wk, kb_id, ask=lambda prompt: ask_model(prompt, build["model"])
+                    wk,
+                    kb_id,
+                    ask=lambda prompt: ask_model(prompt, build["model"], build["instance_id"]),
                 )
                 if folders["renamed"] or folders["merged"]:
                     print(
@@ -98,6 +114,17 @@ def main(instance_id: str, quiet_before: int = 0, quiet_needed: int = 2):
                     )
             except Exception as error:  # never let this stop a check
                 folders = {"error": str(error)[:300]}
+        # The build's model calls, from the gateway's record (only its creator may read
+        # them: the gateway answers with the caller's own calls).
+        model_calls = None
+        if build["created_by"] == runner():
+            try:
+                fetched = llm_calls(build=instance_id)
+                new = save_calls(conn, instance_id, fetched)
+                summary = calls_summary(conn, instance_id)
+                model_calls = {"new": new, **{k: v for k, v in summary.items() if k != "steps"}}
+            except Exception as error:  # never let this stop a check
+                model_calls = {"error": str(error)[:300]}
         stats = wk.wiki_stats(kb_id) or {}
         pages = wk.wiki_pages(kb_id)
         n_links = sum(len(p.get("out_links") or []) for p in pages)
@@ -128,6 +155,7 @@ def main(instance_id: str, quiet_before: int = 0, quiet_needed: int = 2):
         if done:
             note = f"{len(failed)} file(s) failed in WeKnora" if failed else None
             set_status(conn, instance_id, "built", note, finished=True)
+            release_build(wk, build)
         else:
             set_status(conn, instance_id, "building", None)
     report(progress, 99 if done else None)
@@ -145,6 +173,7 @@ def main(instance_id: str, quiet_before: int = 0, quiet_needed: int = 2):
         "saved": saved,
         "knowledge_graph": graph,
         "folders": folders,
+        "model_calls": model_calls,
         "progress": progress["line"],
         "percent": 100 if done else progress["percent"],
     }

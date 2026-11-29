@@ -54,7 +54,61 @@ export type Build = {
   pages_by_type: Record<string, number>
   progress: Progress | null
   review_status: Record<string, number>
+  n_calls: number // model calls recorded for it (wiki.model_calls)
+  n_failed_calls: number
   documents: ReviewRow[]
+}
+
+// One build's model calls (app_backend/get_model_calls.py), from the LLM gateway's record.
+export type CallStep = {
+  purpose: string
+  calls: number
+  failed: number
+  prompt_tokens: number
+  completion_tokens: number
+  seconds: number
+}
+export type ModelCall = {
+  id: string
+  at: string
+  model: string | null
+  purpose: string
+  status: 'ok' | 'error' | 'timeout'
+  failure: string | null
+  seconds: number | null
+  prompt_tokens: number
+  completion_tokens: number
+  run_id: string | null
+}
+export type ModelCalls = {
+  calls: number
+  failed: number
+  prompt_tokens: number
+  completion_tokens: number
+  first: string | null
+  last: string | null
+  steps: CallStep[]
+  matched: string[] // tag (exact), time, time-shared
+  latest: ModelCall[]
+  shown: number
+}
+
+// The wiki steps the gateway tells apart (gateway/purposes.py), in plain words.
+export const CALL_STEPS: Record<string, string> = {
+  page_write: 'Writing or updating wiki pages',
+  citations: 'Linking pages to the passages they come from',
+  candidates: 'Listing the people, agencies and ideas in a review',
+  extraction: 'Extracting entities and concepts from a review',
+  summary_page: "Writing a review's summary page",
+  folders: 'Filing pages into folders',
+  deduplication: 'Merging pages about the same thing',
+  index: "Writing the wiki's index introduction",
+  graph: 'Extracting the knowledge graph',
+  document_profile: 'Profiling a review (short summary)',
+  kb_description: 'Describing the knowledge base',
+  folder_translation: 'Translating Chinese folder names (our repair)',
+  other: 'Other calls',
+  unknown: 'Not recorded (calls from before 29 Nov 2026)',
 }
 
 // The latest check's live progress (f/dhr/O2/progress.py), kept in wiki.instances.stats.
