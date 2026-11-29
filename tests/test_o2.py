@@ -775,9 +775,15 @@ def test_a_wiki_is_deleted_everywhere(monkeypatch):
     monkeypatch.setenv("WM_USERNAME", "me")
     deleted = []
 
+    released = []
+
     class FakeWeKnora:
         def delete_knowledge_base(self, kb_id):
             deleted.append(kb_id)
+            return True
+
+        def release_entry(self, entry_id, build):
+            released.append(build)
             return True
 
     monkeypatch.setattr(delete_wiki, "WeKnora", FakeWeKnora)
@@ -785,7 +791,9 @@ def test_a_wiki_is_deleted_everywhere(monkeypatch):
     monkeypatch.setattr(delete_wiki, "stop_flow", lambda job: f"cancelled {job}")
     asked = []
     monkeypatch.setattr(
-        delete_wiki, "stop_model", lambda others: asked.append(others) or "asked it to stop"
+        delete_wiki,
+        "stop_model",
+        lambda others, model="default": asked.append(others) or "asked it to stop",
     )
 
     with pytest.raises(ValueError, match="both"):
@@ -798,6 +806,7 @@ def test_a_wiki_is_deleted_everywhere(monkeypatch):
     # A workspace admin may delete someone else's build, but leaves their model job alone.
     monkeypatch.setattr(delete_wiki, "is_admin", lambda: True)
     result = delete_wiki.main("keep1", "keep1")
+    assert released == ["keep1"]  # its owner's WeKnora entry is free again
     assert "left me's model job alone" in result["model_job"] and asked == []
     with connect(url) as conn:
         conn.execute(
@@ -1377,8 +1386,13 @@ class FakeModels:
 
     def __call__(self, request):
         self.calls.append((request.method, request.url.path))
-        if request.method == "GET":
+        if request.method == "GET" and request.url.path.endswith("/models"):
             return httpx.Response(200, json={"success": True, "data": self.models})
+        if request.method == "GET":
+            found = [m for m in self.models if m["id"] == request.url.path.split("/")[-1]]
+            if not found:
+                return httpx.Response(404, json={"success": False})
+            return httpx.Response(200, json={"success": True, "data": found[0]})
         body = json.loads(request.content)
         if request.url.path.endswith("/credentials"):
             self.keys[request.url.path.split("/")[-2]] = body["api_key"]
@@ -1398,36 +1412,134 @@ class FakeModels:
         return httpx.Response(200, json={"success": True, "data": entry})
 
 
-def test_a_models_entry_is_copied_from_the_persons_own_with_their_token():
+BF16_GRAPHS = {**BF16, "id": "qwen-27b-bf16-graphs", "label": "Qwen3.8 27B BF16 graphs"}
+
+
+def test_one_entry_per_person_is_reused_for_every_model_never_copied():
+    """29 Nov 2026 (problem "duplicate WeKnora model entries"): each new model choice used to
+    copy another entry. Now "Qwen (<you>)" is switched to the chosen model instead."""
     hand_made = {
         "id": "m1",
-        "name": "Qwen/Qwen3.8-27B-FP8",
+        "name": "default",
         "display_name": "Qwen (rshields2004)",
         "type": "KnowledgeQA",
         "source": "remote",
-        "parameters": {"base_url": "http://llm-gateway:8000/v1", "context_window": 32768},
+        "description": "made by hand",
+        "parameters": {"base_url": "http://llm-gateway:8000/v1"},
     }
     someone_elses = {**hand_made, "id": "m9", "display_name": "Qwen (markcoding05)"}
     fake = FakeModels([someone_elses, hand_made])
     wk = fake_weknora(fake, shared=True)
 
     entry = wk.model_entry(BF16, user="rshields2004")
-    assert entry["id"] == "m3" and entry["name"] == "qwen-27b-bf16"
-    assert entry["display_name"] == "Qwen3.8 27B BF16 (rshields2004)"
+    assert entry["id"] == "m1" and entry["name"] == "qwen-27b-bf16"
+    assert entry["display_name"] == "Qwen (rshields2004)"
     assert entry["parameters"]["context_window"] == 131072
     assert entry["parameters"]["max_concurrency"] == 64
-    assert ("POST", "/api/v1/models/m1/copy") in fake.calls  # their own, not markcoding05's
-    assert not any(k == "api_key" for k in entry["parameters"])  # the key stays WeKnora's copy
+    assert "Qwen/Qwen3.8-27B through the NarraTrace LLM gateway" in entry["description"]
+    assert not any(path.endswith("/copy") for _, path in fake.calls)
+    assert someone_elses["name"] == "default"  # never touched
 
     fake.calls.clear()
-    assert wk.model_entry(BF16, user="rshields2004")["id"] == "m3"
-    assert fake.calls == [("GET", "/api/v1/models")]  # already there: nothing changed
+    assert wk.model_entry(BF16, user="rshields2004")["id"] == "m1"
+    assert fake.calls == [("GET", "/api/v1/models")]  # already right: nothing changed
 
-    def no_token():
-        raise RuntimeError("job tokens can't make tokens")
+    assert wk.model_entry(BF16_GRAPHS, user="rshields2004")["id"] == "m1"
+    assert hand_made["name"] == "qwen-27b-bf16-graphs"
+    assert len(fake.models) == 2  # still one entry each: no duplicates
 
-    with pytest.raises(WeKnoraError, match="Couldn't make a Windmill token"):
-        wk.model_entry(BF16, user="ks0610", new_token=no_token)
+
+def test_older_copies_are_left_alone_and_their_own_entry_chosen():
+    """Entries the pipeline copied before 29 Nov stay (older wikis use them)."""
+    own = {
+        "id": "m1",
+        "name": "default",
+        "display_name": "Qwen (rshields2004)",
+        "type": "KnowledgeQA",
+        "created_at": "2026-11-26T17:42:37Z",
+        "parameters": {"base_url": "http://llm-gateway:8000/v1"},
+    }
+    old_copy = {
+        **own,
+        "id": "m2",
+        "name": "qwen-27b-bf16",
+        "display_name": "Qwen3.8 27B BF16 (rshields2004)",
+        "created_at": "2026-11-26T17:43:39Z",
+        "parameters": {**own["parameters"], "context_window": 131072, "max_concurrency": 64},
+    }
+    fake = FakeModels([old_copy, own])
+    entry = fake_weknora(fake, shared=True).model_entry(BF16, user="rshields2004")
+    assert entry["id"] == "m1"  # their "Qwen (...)", even though m2 already matches
+    assert old_copy["name"] == "qwen-27b-bf16" and len(fake.models) == 2
+
+
+def test_someone_with_only_an_older_copy_has_it_renamed_not_copied():
+    old_copy = {
+        "id": "m4",
+        "name": "qwen-27b-bf16",
+        "display_name": "Qwen3.8 27B BF16 (ks0610)",
+        "type": "KnowledgeQA",
+        "parameters": {"base_url": "http://llm-gateway:8000/v1"},
+    }
+    fake = FakeModels([old_copy])
+    entry = fake_weknora(fake, shared=True).model_entry(BF16_GRAPHS, user="ks0610")
+    assert entry["id"] == "m4" and entry["display_name"] == "Qwen (ks0610)"
+    assert entry["name"] == "qwen-27b-bf16-graphs" and len(fake.models) == 1
+
+
+def test_a_build_is_stamped_on_the_entry_and_taken_off_when_it_ends():
+    """29 Nov 2026: WeKnora sends the entry's custom headers with every call, so the gateway
+    can record which build each call was for."""
+    mine = {
+        "id": "m1",
+        "name": "qwen-27b-bf16",
+        "display_name": "Qwen (rshields2004)",
+        "type": "KnowledgeQA",
+        "parameters": {
+            "context_window": 131072,
+            "max_concurrency": 64,
+            "custom_headers": {"X-Other": "kept"},
+        },
+    }
+    fake = FakeModels([mine])
+    wk = fake_weknora(fake, shared=True)
+    entry = wk.model_entry(BF16, user="rshields2004", build="wiki-1", in_use=lambda i: {})
+    headers = entry["parameters"]["custom_headers"]
+    assert headers == {"X-Other": "kept", "X-NarraTrace-Build": "wiki-1"}
+    # check_setup (no build yet) leaves the stamp alone; a newer build replaces it.
+    assert wk.model_entry(BF16, user="rshields2004")["parameters"]["custom_headers"] == headers
+    wk.model_entry(BF16_GRAPHS, user="rshields2004", build="wiki-2", in_use=lambda i: {})
+    assert mine["parameters"]["custom_headers"]["X-NarraTrace-Build"] == "wiki-2"
+    assert mine["name"] == "qwen-27b-bf16-graphs" and len(fake.models) == 1
+
+    assert wk.release_entry("m1", "wiki-1") is False  # not its stamp any more
+    assert mine["parameters"]["custom_headers"]["X-NarraTrace-Build"] == "wiki-2"
+    assert wk.release_entry("m1", "wiki-2") is True
+    assert mine["parameters"]["custom_headers"] == {"X-Other": "kept"}
+    assert mine["name"] == "qwen-27b-bf16-graphs"  # nothing else changed
+    assert wk.release_entry("m1", "wiki-2") is False
+    assert wk.release_entry("gone", "wiki-2") is False
+    assert wk.release_entry(None, "wiki-2") is False
+
+
+def test_one_build_at_a_time_per_person():
+    mine = {
+        "id": "m1",
+        "name": "qwen-27b-bf16",
+        "display_name": "Qwen (rshields2004)",
+        "type": "KnowledgeQA",
+        "parameters": {"context_window": 131072, "max_concurrency": 64},
+    }
+    fake = FakeModels([mine])
+    wk = fake_weknora(fake, shared=True)
+    running = {"m1": {"wiki-1": "qwen-27b-bf16"}}
+    for model in (BF16, BF16_GRAPHS):  # the same model too: calls would be mixed up
+        with pytest.raises(WeKnoraError, match=r"still running: wiki-1 \(qwen-27b-bf16\)"):
+            wk.model_entry(model, user="rshields2004", build="wiki-2", in_use=running.get)
+    assert mine["name"] == "qwen-27b-bf16" and "custom_headers" not in mine["parameters"]
+    # The build itself (create_wiki runs after its row exists... or is retried) is fine.
+    entry = wk.model_entry(BF16, user="rshields2004", build="wiki-1", in_use=running.get)
+    assert entry["parameters"]["custom_headers"] == {"X-NarraTrace-Build": "wiki-1"}
 
 
 def test_with_no_entry_at_all_one_is_made_from_scratch_with_a_new_token():
@@ -1438,7 +1550,7 @@ def test_with_no_entry_at_all_one_is_made_from_scratch_with_a_new_token():
     wk = fake_weknora(fake, shared=True)
     until = date.today() + timedelta(days=365)
     entry = wk.model_entry(BF16, user="ks0610", new_token=lambda: ("tok-new", until))
-    assert entry["name"] == "qwen-27b-bf16" and entry["display_name"] == "Qwen3.8 27B BF16 (ks0610)"
+    assert entry["name"] == "qwen-27b-bf16" and entry["display_name"] == "Qwen (ks0610)"
     assert entry["parameters"] == {
         "base_url": "http://llm-gateway:8000/v1",
         "provider": "generic",
@@ -1448,23 +1560,55 @@ def test_with_no_entry_at_all_one_is_made_from_scratch_with_a_new_token():
     assert fake.keys[entry["id"]] == "tok-new"
     assert f"valid until {until.isoformat()}" in entry["description"]
 
+    # Switching model keeps the token's end date in the description, and makes nothing new.
+    switched = wk.model_entry(BF16_GRAPHS, user="ks0610", new_token=lambda: pytest.fail("new"))
+    assert switched["id"] == entry["id"] and len(fake.models) == 1
+    assert f"valid until {until.isoformat()}" in switched["description"]
+
     # A month before the token ends, the pipeline gives the entry a new one.
     soon = (date.today() + timedelta(days=10)).isoformat()
     stored = fake.models[0]
     stored["description"] = stored["description"].replace(until.isoformat(), soon)
     later = date.today() + timedelta(days=365)
-    renewed = wk.model_entry(BF16, user="ks0610", new_token=lambda: ("tok-2", later))
+    renewed = wk.model_entry(BF16_GRAPHS, user="ks0610", new_token=lambda: ("tok-2", later))
     assert fake.keys[entry["id"]] == "tok-2" and later.isoformat() in renewed["description"]
     calls = len(fake.calls)
-    wk.model_entry(BF16, user="ks0610", new_token=lambda: pytest.fail("renewed too soon"))
+    wk.model_entry(BF16_GRAPHS, user="ks0610", new_token=lambda: pytest.fail("renewed too soon"))
     assert len(fake.calls) == calls + 1  # just the look
+
+    def no_token():
+        raise RuntimeError("job tokens can't make tokens")
+
+    with pytest.raises(WeKnoraError, match="Couldn't make a Windmill token"):
+        wk.model_entry(BF16, user="someone_new", new_token=no_token)
+
+    made = wk.model_entry(BF16, user="newcomer", new_token=lambda: ("t", until), build="w9")
+    assert made["parameters"]["custom_headers"] == {"X-NarraTrace-Build": "w9"}
+
+
+def test_making_an_entry_is_never_retried():
+    """A retried POST /models after a lost answer could make a second entry."""
+    from datetime import date
+
+    calls = []
+
+    def handler(request):
+        calls.append(request.method)
+        if request.method == "GET":
+            return httpx.Response(200, json={"success": True, "data": []})
+        return httpx.Response(502, text="bad gateway")
+
+    wk = fake_weknora(handler, shared=True)
+    with pytest.raises(WeKnoraError, match="502"):
+        wk.model_entry(BF16, user="ks0610", new_token=lambda: ("t", date.today()))
+    assert calls.count("POST") == 1
 
 
 def test_a_models_entry_follows_the_gateways_numbers():
     made = {
         "id": "m2",
         "name": "qwen-27b-bf16",
-        "display_name": "Qwen3.8 27B BF16 (rshields2004)",
+        "display_name": "Qwen (rshields2004)",
         "type": "KnowledgeQA",
         "parameters": {"context_window": 65536, "max_concurrency": 32},
     }
@@ -1500,3 +1644,138 @@ def test_the_token_comes_from_the_windmill_client(monkeypatch):
     token, until = weknora.make_gateway_token()
     assert token == "tok-api" and posted[0][0] == "/users/tokens/create"
     assert posted[0][1]["label"] == "NarraTrace WeKnora model entries"
+
+
+def test_each_builds_model_calls_are_kept_against_a_real_database(monkeypatch):
+    """29 Nov 2026: the model call history of each wiki build (needs DHR_TEST_DATABASE_URL)."""
+    import os
+    from datetime import datetime, timezone
+
+    url = os.environ.get("DHR_TEST_DATABASE_URL")
+    if not url:
+        pytest.skip("set DHR_TEST_DATABASE_URL to an empty test database to run this")
+    os.environ["DHR_DATABASE_URL"] = url
+    from f.dhr.db import apply_migrations, connect
+    from f.dhr.O2 import wiki_store
+    from f.dhr.O2.model_calls import model_calls
+
+    def at(hour):
+        return datetime(2026, 11, 26, hour, tzinfo=timezone.utc)
+
+    with connect(url) as conn:
+        for schema in ("corpus", "evaluation", "scratch"):
+            conn.execute(f"CREATE SCHEMA IF NOT EXISTS {schema}")
+        apply_migrations(conn)
+        conn.execute("DELETE FROM wiki.instances WHERE instance_id LIKE 'mc-%'")
+        for instance_id, status, start, end, entry in (
+            ("mc-old", "built", at(10), at(12), "e-old"),
+            ("mc-twin", "built", at(11), at(13), "e-old"),  # overlaps mc-old
+            ("mc-new", "building", at(20), None, "e1"),
+        ):
+            conn.execute(
+                "INSERT INTO wiki.instances (instance_id, name, created_by, dataset, reviews,"
+                " model, settings, status, created_at, finished_at) VALUES (%s, 'n', 'me',"
+                " 'DHRC-100', 'pilot', 'qwen-27b-bf16', %s, %s, %s, %s)",
+                (instance_id, json.dumps({"weknora_model_id": entry}), status, start, end),
+            )
+        # One build at a time: mc-new is still running through entry e1.
+        assert wiki_store.builds_in_use(conn, "me", "e1") == {"mc-new": "qwen-27b-bf16"}
+        assert wiki_store.builds_in_use(conn, "me", "e-old") == {}
+        assert wiki_store.builds_in_use(conn, "someone", "e1") == {}
+
+        new_calls = [
+            {
+                "id": "c1",
+                "at": at(20).timestamp() + 60,
+                "model": "qwen-27b-bf16",
+                "purpose": "page_write",
+                "status": "ok",
+                "seconds": 4.5,
+                "prompt_tokens": 1000,
+                "completion_tokens": 200,
+                "run_id": "gw-1",
+                "build": "mc-new",
+            },
+            {
+                "id": "c2",
+                "at": at(20).timestamp() + 90,
+                "model": "qwen-27b-bf16",
+                "purpose": "folders",
+                "status": "timeout",
+                "error": "no answer in time",
+                "seconds": 3600,
+                "build": "mc-new",
+            },
+        ]
+        assert wiki_store.save_calls(conn, "mc-new", new_calls) == 2
+        assert wiki_store.save_calls(conn, "mc-new", new_calls) == 0  # already there
+        summary = wiki_store.calls_summary(conn, "mc-new")
+        assert summary["calls"] == 2 and summary["failed"] == 1
+        assert summary["prompt_tokens"] == 1000 and summary["completion_tokens"] == 200
+        assert {s["purpose"] for s in summary["steps"]} == {"page_write", "folders"}
+        assert summary["first"].startswith("2026-11-26T20:01")
+
+    # The O2 app: counts in the build list, and the calls (failures in a few words only).
+    from f.dhr.O2.app_backend import get_model_calls, get_wikis
+
+    shown = get_model_calls.main("mc-new")
+    assert shown["calls"] == 2 and shown["matched"] == ["tag"] and shown["shown"] == 2
+    newest, oldest = shown["latest"]
+    assert newest["status"] == "timeout" and "GPU" in newest["failure"]
+    assert oldest["purpose"] == "page_write" and oldest["failure"] is None
+    assert "error" not in newest  # the full error stays in the database
+    listed = {b["instance_id"]: b for b in get_wikis.main()["builds"]}
+    assert (listed["mc-new"]["n_calls"], listed["mc-new"]["n_failed_calls"]) == (2, 1)
+    assert get_model_calls.failure("error", "prompt too long (99999 tokens)").startswith("prompt")
+    assert get_model_calls.failure("error", "Blythe: /home/u/x failed") == (
+        "the model job on Blythe failed"
+    )
+
+    # An older build: no tagged calls, so they are matched by person, model and time.
+    monkeypatch.setenv("WM_USERNAME", "me")
+    asked = []
+
+    def gateway_calls(build=None, model=None, since=None, until=None):
+        asked.append({"build": build, "model": model, "since": since, "until": until})
+        if build:
+            return []
+        old = [
+            {
+                "id": "u1",
+                "at": at(10).timestamp() + 5,
+                "model": "qwen-27b-bf16",
+                "build": None,
+                "purpose": "unknown",
+                "status": "ok",
+                "prompt_tokens": 50,
+                "completion_tokens": 5,
+            },
+            {
+                "id": "u2",
+                "at": at(11).timestamp(),
+                "model": "qwen-27b-bf16",
+                "build": "other",
+                "purpose": "unknown",
+                "status": "ok",
+            },  # tagged for another build: not this one
+        ]
+        return [c for c in old if since <= c["at"] <= until]
+
+    monkeypatch.setattr(model_calls, "llm_calls", gateway_calls)
+    result = model_calls.main("mc-old")
+    assert result["matched"] == "time-shared" and result["shared_with"] == ["mc-twin"]
+    assert result["calls"] == 1 and result["new"] == 1
+    assert asked[1]["model"] == "qwen-27b-bf16"
+    assert asked[1]["since"] == at(10).timestamp() and asked[1]["until"] == at(12).timestamp()
+    with connect(url) as conn:
+        (matched,) = conn.execute(
+            "SELECT matched FROM wiki.model_calls WHERE instance_id = 'mc-old'"
+        ).fetchone()
+    assert matched == "time-shared"
+    assert model_calls.main("mc-old")["new"] == 0  # safe to run again
+
+    monkeypatch.setenv("WM_USERNAME", "someone-else")
+    with pytest.raises(ValueError, match="only they"):
+        model_calls.main("mc-old")
+    with connect(url) as conn:  # leave no running build behind for the other tests
+        conn.execute("DELETE FROM wiki.instances WHERE instance_id LIKE 'mc-%'")

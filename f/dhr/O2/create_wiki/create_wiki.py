@@ -22,9 +22,17 @@ in parts can't be resumed; make a new one. The other knowledge-base settings add
 stay: chunking, the wiki's throughput settings and the knowledge graph, on by default
 (f/dhr/O2/kb_settings.py lists them, and the ones that stay fixed, with reasons).
 
+Fix (29 Nov 2026, problem "duplicate WeKnora model entries"): the pipeline copied a new
+WeKnora model entry for every model a person chose. Solution: each person has one entry,
+"Qwen (<username>)", which this switches to the chosen model, under a per-person lock, as it
+records the build (f/dhr/weknora.py model_entry). It also stamps the build's id on the entry,
+so WeKnora tags each of its model calls with it (the build's call history, kept in
+wiki.model_calls by check_wiki). It stops, before anything is made, if another build of
+theirs is still running: one at a time per person.
+
 Records a new build in wiki.instances, creates a knowledge base in the team's WeKnora space
 (wiki on, knowledge graph on unless turned off, vector and keyword search off) with the
-runner's own WeKnora entry for the chosen model (a key of the LLM gateway's catalogue, or
+runner's one WeKnora entry, pointed at the chosen model (a key of the LLM gateway's catalogue, or
 "default"; recorded in wiki.instances.model) and the DHR instructions (f/dhr/O2/instructions.py,
 or the text given here), then uploads each chosen review as one Markdown file
 (f/dhr/O2/reviews.py), and records exactly what was uploaded in wiki.documents. WeKnora
@@ -47,7 +55,16 @@ from ..instructions import CONTENT, EXTRACTION, GRANULARITIES
 from ..kb_settings import check_settings, chunking_config, graph_config, wiki_tuning
 from ..progress import report_upload
 from ..reviews import check_choices, choose_reviews, review_file
-from ..wiki_store import flow_job_id, get_instance, new_instance_id, runner, set_status
+from ..wiki_store import (
+    builds_in_use,
+    entry_lock,
+    flow_job_id,
+    get_instance,
+    new_instance_id,
+    release_build,
+    runner,
+    set_status,
+)
 
 
 def main(
@@ -117,7 +134,6 @@ def main(
             kb_id = build["kb_id"]
         else:
             chosen_model = model_info(model)
-            model_id = model_id or wk.model_entry(chosen_model)["id"]
             instance_id = new_instance_id()
             name = name.strip() or f"{dataset} {reviews} ({instance_id})"
             settings = {
@@ -125,31 +141,50 @@ def main(
                 "template_guidance": template_guidance,
                 "extraction_instructions": extraction,
                 "content_instructions": content,
-                "weknora_model_id": model_id,
+                "weknora_model_id": None,  # set below, under the lock
                 "model": {k: chosen_model[k] for k in ("id", "label", "model", "context_window")},
                 "doc_ids": doc_ids if reviews == "chosen" else None,
                 "knowledge_base": kb,
             }
             # Fails before anything is made if a review is missing.
             chosen = choose_reviews(conn, dataset, reviews, doc_ids)
-            conn.execute(
-                """
-                INSERT INTO wiki.instances (instance_id, name, created_by, flow_job_id, git_commit,
-                    dataset, reviews, model, settings)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-                """,
-                (
-                    instance_id,
-                    name,
-                    runner(),
-                    flow_job_id(),
-                    GIT_COMMIT,
-                    dataset,
-                    reviews,
-                    chosen_model["id"],  # the gateway's key: later steps ask for it by this
-                    json.dumps(settings),
-                ),
-            )
+            # The runner's one WeKnora entry, switched to the chosen model, and the new
+            # build's row, under their lock: another of their builds starting meanwhile sees
+            # this one and can't switch the entry under it (f/dhr/weknora.py model_entry).
+            # model_id (check_setup's answer) is the same entry; if not, the entry wins.
+            with conn.transaction():
+                entry_lock(conn, runner())
+                entry = wk.model_entry(
+                    chosen_model,
+                    user=runner(),
+                    in_use=lambda entry_id: builds_in_use(conn, runner(), entry_id),
+                    build=instance_id,  # WeKnora tags this build's calls with it
+                )
+                if model_id and model_id != entry["id"]:
+                    print(
+                        f"Using your WeKnora entry {entry['id']} rather than the given {model_id}.",
+                        flush=True,
+                    )
+                model_id = entry["id"]
+                settings["weknora_model_id"] = model_id
+                conn.execute(
+                    """
+                    INSERT INTO wiki.instances (instance_id, name, created_by, flow_job_id, git_commit,
+                        dataset, reviews, model, settings)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    (
+                        instance_id,
+                        name,
+                        runner(),
+                        flow_job_id(),
+                        GIT_COMMIT,
+                        dataset,
+                        reviews,
+                        chosen_model["id"],  # the gateway's key: later steps ask for it by this
+                        json.dumps(settings),
+                    ),
+                )
             try:
                 made = wk.create_knowledge_base(
                     name=name,
@@ -167,6 +202,7 @@ def main(
                 )
             except WeKnoraError as error:
                 set_status(conn, instance_id, "failed", str(error), finished=True)
+                release_build(wk, {"instance_id": instance_id, "settings": settings})
                 raise
             kb_id = made["id"]
             conn.execute(
@@ -264,6 +300,7 @@ def main(
                 f"no file could be uploaded: {failed[0]['error']}",
                 True,
             )
+            release_build(wk, get_instance(conn, instance_id))
             raise WeKnoraError(f"No file could be uploaded: {failed[0]['error']}")
         note = (
             f"{len(failed)} file(s) failed to upload; rerun with this instance_id"

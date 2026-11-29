@@ -9,7 +9,8 @@
 
 Read-only: lists wiki.instances newest first, each with how its reviews fared in WeKnora
 (one row per review; review_status counts uploaded files)
-and how many pages, links and page types its saved copy has. The instructions each build
+and how many pages, links and page types its saved copy has, and how many model calls it made
+(wiki.model_calls; the calls themselves come from get_model_calls). The instructions each build
 was given are included, so a build can be read back exactly.
 """
 
@@ -30,7 +31,10 @@ SELECT i.instance_id, i.name, i.created_by, i.created_at, i.finished_at, i.saved
             WHERE p.instance_id = i.instance_id GROUP BY page_type) t) AS pages_by_type,
        (SELECT coalesce(jsonb_object_agg(coalesce(parse_status, 'unknown'), n), '{}') FROM (
             SELECT parse_status, count(*) AS n FROM wiki.documents d
-            WHERE d.instance_id = i.instance_id GROUP BY parse_status) t) AS review_status
+            WHERE d.instance_id = i.instance_id GROUP BY parse_status) t) AS review_status,
+       (SELECT count(*) FROM wiki.model_calls c WHERE c.instance_id = i.instance_id) AS n_calls,
+       (SELECT count(*) FROM wiki.model_calls c
+        WHERE c.instance_id = i.instance_id AND c.status <> 'ok') AS n_failed_calls
 FROM wiki.instances AS i
 ORDER BY i.created_at DESC
 """
@@ -56,6 +60,8 @@ BUILD_COLUMNS = (
     "n_links",
     "pages_by_type",
     "review_status",
+    "n_calls",
+    "n_failed_calls",
 )
 # One row per review. (Builds made on 25 Nov while reviews were briefly uploaded in parts have
 # several rows per review, added up here: "completed" once every one is.)

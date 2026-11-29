@@ -7,6 +7,7 @@ Run with `uvicorn --factory gateway.app:create_app` (gateway/Dockerfile does).
     GET  /v1/models             the model it serves
     GET  /status                your session: your job on Blythe and your waiting calls
     GET  /usage                 your calls and tokens so far
+    GET  /calls                 your calls one by one (?build=... for one wiki build)
     GET  /health                for Docker's health check (no key needed)
 
 The API key is your Windmill token: WM_TOKEN inside a Windmill script, or a token you make
@@ -28,6 +29,7 @@ import dataclasses
 import hashlib
 import json
 import os
+import secrets
 import threading
 import time
 from pathlib import Path
@@ -39,6 +41,7 @@ from fastapi.responses import JSONResponse
 from f.dhr.blythe import Blythe, BlytheError, load_account
 
 from .openai_format import RequestError, to_completion, to_prompt
+from .purposes import purpose as call_purpose
 from .sessions import MODELS, GatewayError, Session, Settings, describe
 
 
@@ -121,8 +124,49 @@ class Gateway:
 
     def record(self, entry: dict) -> None:
         self.data.mkdir(parents=True, exist_ok=True)
-        with open(self.data / "usage.jsonl", "a", encoding="utf-8") as f:
+        with self.lock, open(self.data / "usage.jsonl", "a", encoding="utf-8") as f:
             f.write(json.dumps(entry) + "\n")
+
+    def calls(
+        self,
+        user: str,
+        build: str | None = None,
+        model: str | None = None,
+        since: float | None = None,
+        until: float | None = None,
+        limit: int = 5000,
+    ) -> list[dict]:
+        """The person's own calls, oldest first, from usage.jsonl. A call recorded before
+        29 Nov 2026 has no id, build, purpose or status: it gets an id made from its line,
+        status "ok" (only answered calls were recorded then) and purpose "unknown"."""
+        found = []
+        path = self.data / "usage.jsonl"
+        if not path.exists():
+            return found
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            entry = json.loads(line)
+            if entry.get("user") != user:
+                continue
+            if build is not None and entry.get("build") != build:
+                continue
+            if model is not None and entry.get("model") != model:
+                continue
+            at = entry.get("at", 0)
+            if (since is not None and at < since) or (until is not None and at > until):
+                continue
+            found.append(
+                {
+                    "id": entry.get("id") or "u" + hashlib.sha256(line.encode()).hexdigest()[:20],
+                    "status": "ok",
+                    "purpose": "unknown",
+                    "build": None,
+                    "error": None,
+                    **entry,
+                }
+            )
+        return found[-limit:] if limit else found
 
     def usage(self, user: str) -> dict:
         totals = {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0}
@@ -130,7 +174,7 @@ class Gateway:
         if path.exists():
             for line in path.read_text(encoding="utf-8").splitlines():
                 entry = json.loads(line)
-                if entry.get("user") == user:
+                if entry.get("user") == user and entry.get("status", "ok") == "ok":
                     totals["calls"] += 1
                     totals["prompt_tokens"] += entry.get("prompt_tokens", 0)
                     totals["completion_tokens"] += entry.get("completion_tokens", 0)
@@ -237,6 +281,27 @@ def create_app(gateway: Gateway | None = None) -> FastAPI:
             return problem
         return gateway.usage(user)
 
+    @app.get("/calls")
+    def calls(
+        request: Request,
+        build: str | None = None,
+        model: str | None = None,
+        since: float | None = None,
+        until: float | None = None,
+        limit: int = 5000,
+    ):
+        """Your own calls, oldest first: at (Unix time), id, model, build (the wiki build that
+        made it: the X-NarraTrace-Build header), purpose (gateway/purposes.py), status (ok,
+        error, timeout), error, seconds, prompt_tokens, completion_tokens, run_id (the job on
+        Blythe). Filter by build, model or time (since/until, Unix seconds); limit = newest N."""
+        user, _, problem = caller(request)
+        if problem:
+            return problem
+        if model is not None:
+            model = gateway.settings.resolve(model) or model
+        limit = max(0, min(limit, 50000))
+        return {"user": user, "data": gateway.calls(user, build, model, since, until, limit)}
+
     @app.post("/v1/chat/completions")
     async def chat(request: Request):
         user, token, problem = caller(request)
@@ -254,7 +319,34 @@ def create_app(gateway: Gateway | None = None) -> FastAPI:
         except RequestError as problem:
             return error(400, str(problem), "invalid_request_error", problem.code)
 
+        # Every call is recorded, answered or not (29 Nov 2026: the call history of each
+        # wiki build). The build comes from the X-NarraTrace-Build header, which WeKnora
+        # sends from the person's model entry while their build runs (f/dhr/weknora.py).
         started = time.monotonic()
+        call = {
+            "id": secrets.token_hex(10),
+            "at": int(time.time()),
+            "user": user,
+            "model": key,
+            "kind": "labels" if "labels" in prompt else "chat",
+            "build": (request.headers.get("x-narratrace-build") or "").strip()[:80] or None,
+            "purpose": call_purpose(body, request.headers.get("x-narratrace-purpose")),
+        }
+
+        def finish(status: str, problem: str | None = None, **more):
+            gateway.record(
+                {
+                    **call,
+                    "status": status,
+                    "error": problem[:300] if problem else None,
+                    "seconds": round(time.monotonic() - started, 2),
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "run_id": None,
+                    **more,
+                }
+            )
+
         future = gateway.session(user, token, key).submit(prompt)
         try:
             result = await asyncio.wait_for(
@@ -262,31 +354,29 @@ def create_app(gateway: Gateway | None = None) -> FastAPI:
             )
         except asyncio.TimeoutError:
             future.cancel()
+            finish("timeout", "no answer in time (waiting for a GPU?)")
             return error(
                 504, "No answer in time: the model may still be waiting for a GPU.", "timeout"
             )
         except RequestError as problem:
+            finish("error", str(problem))
             return error(400, str(problem), "invalid_request_error")
         except (GatewayError, BlytheError) as problem:
+            finish("error", str(problem))
             return error(502, str(problem), "server")
         if result.get("error"):
+            finish("error", result["error"], run_id=result.get("run_id"))
             if result["error"].startswith("prompt too long"):
                 return error(
                     400, result["error"], "invalid_request_error", "context_length_exceeded"
                 )
             return error(502, result["error"], "server")
         completion = to_completion(result, key, bool(prompt.get("tools")))
-        gateway.record(
-            {
-                "at": int(time.time()),
-                "user": user,
-                "model": key,
-                "kind": "labels" if "labels" in prompt else "chat",
-                "run_id": result.get("run_id"),
-                "seconds": round(time.monotonic() - started, 2),
-                "prompt_tokens": completion["usage"]["prompt_tokens"],
-                "completion_tokens": completion["usage"]["completion_tokens"],
-            }
+        finish(
+            "ok",
+            run_id=result.get("run_id"),
+            prompt_tokens=completion["usage"]["prompt_tokens"],
+            completion_tokens=completion["usage"]["completion_tokens"],
         )
         return completion
 

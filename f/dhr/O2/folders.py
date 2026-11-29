@@ -111,12 +111,16 @@ SCHEMA = {
 }
 
 
-def ask_model(prompt: str, model: str = "default") -> str:
+def ask_model(prompt: str, model: str = "default", build: str | None = None) -> str:
     """One short call to the runner's model through the gateway (waits at most 3 minutes).
-    model: the build's model (wiki.instances.model), so no other model job is started."""
+    model: the build's model (wiki.instances.model), so no other model job is started.
+    build: its instance_id, so the call shows in that build's call history."""
     from ..llm import client
 
-    reply = client(timeout=180, max_retries=0).chat.completions.create(
+    headers = {"X-NarraTrace-Purpose": "folder_translation"}
+    if build:
+        headers["X-NarraTrace-Build"] = build
+    reply = client(timeout=180, max_retries=0, default_headers=headers).chat.completions.create(
         model=model or "default",
         messages=[{"role": "user", "content": prompt}],
         max_tokens=1500,

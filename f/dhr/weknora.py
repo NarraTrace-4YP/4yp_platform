@@ -9,15 +9,16 @@ so the whole team can open every build in WeKnora.
 
 The model still runs on the account of whoever starts the work: WeKnora calls the LLM
 gateway with that person's Windmill token as the API key, and the gateway logs in to Blythe
-as them. WeKnora.model_entry() makes each person's entry for every model a build chooses
-(26 Nov 2026), so nobody adds models in WeKnora by hand: model name = the gateway's key for
-it (e.g. qwen-27b-bf16), display name "<label> (<username>)", the model's context window
-and concurrency, and as API key a Windmill token made for them for this (valid
-TOKEN_DAYS days, renewed by the pipeline a month before it ends; they see it in Windmill:
-Account settings > Tokens). Someone who already has an entry of their own ("Qwen
-(<username>)") has it copied instead, token and all. So a build by markcoding05 on
-qwen-27b-bf16 uses "Qwen3.8 27B BF16 (markcoding05)", which runs on markcoding05's Blythe
-account, never on someone else's.
+as them. Each person has ONE entry, "Qwen (<username>)" (29 Nov 2026; before that the
+pipeline copied a new entry for every model chosen). WeKnora.model_entry() points it at the
+model a build chooses: model name = the gateway's key for it (e.g. qwen-27b-bf16), the
+model's context window and concurrency. Nobody adds it by hand: if a person has none, it is
+made with, as API key, a Windmill token made for them for this (valid TOKEN_DAYS days,
+renewed by the pipeline a month before it ends; they see it in Windmill: Account settings >
+Tokens). One they made themselves keeps their own token. So a build by markcoding05 on
+qwen-27b-bf16 uses "Qwen (markcoding05)", switched to qwen-27b-bf16, which runs on
+markcoding05's Blythe account, never on someone else's. Because the entry is shared by a
+person's builds, a build on another model waits until their running ones have finished.
 
 A personal key in u/<you>/weknora_api_key (an API key from your own space) is still used if
 the shared one is missing; then any chat model named after the gateway model's key will do.
@@ -43,6 +44,9 @@ GATEWAY_URL = "http://llm-gateway:8000/v1"  # what WeKnora calls the models thro
 TOKEN_DAYS = 365  # how long the Windmill token in a made entry lasts
 RENEW_DAYS = 30  # renew it when this close to its end
 VALID_UNTIL = re.compile(r"valid until (\d{4}-\d{2}-\d{2})")
+# Sent by WeKnora with every call made through a person's entry while one of their builds
+# runs, so the LLM gateway can record which build each call was for (29 Nov 2026).
+BUILD_HEADER = "X-NarraTrace-Build"
 
 
 def make_gateway_token() -> tuple[str, date]:
@@ -229,31 +233,86 @@ class WeKnora:
             )
         return found[0]
 
-    def model_entry(self, model: dict, user: str | None = None, new_token=None) -> dict:
-        """The runner's own entry for a gateway model, made if missing (see the top of this
-        file). `model` is one entry of f/dhr/llm.models()["data"]: id (the gateway's key),
-        label, model, context_window, concurrency. An entry whose context window or
-        concurrency no longer match the gateway's is updated, and one whose token (made by
-        this) is near its end gets a new one. new_token() -> (token, valid until); by default
-        a Windmill token for the runner (make_gateway_token)."""
+    def model_entry(
+        self,
+        model: dict,
+        user: str | None = None,
+        new_token=None,
+        in_use=None,
+        build: str | None = None,
+    ) -> dict:
+        """The runner's one WeKnora entry, pointed at the gateway model a build chose (see the
+        top of this file). `model` is one entry of f/dhr/llm.models()["data"]: id (the
+        gateway's key), label, model, context_window, concurrency.
+
+        Fix (29 Nov 2026, problem "duplicate WeKnora model entries"): this used to copy a new
+        entry for every model a person chose ("Qwen3.8 27B BF16 (rshields2004)", then
+        "... graphs (rshields2004)", next to "Qwen (rshields2004)"), all with the same token.
+        Rowan chose one entry per person: "Qwen (<user>)" is reused for every build and its
+        model name, context window and concurrency are switched to the chosen model. Nothing
+        is ever copied. Someone with only older pipeline-made entries has their oldest one
+        renamed to "Qwen (<user>)"; someone with none gets one made, with a new token.
+        Entries made before the fix are left alone, since older wikis still use them.
+
+        build: the new build's instance_id, stamped on the entry as a custom header
+        (BUILD_HEADER) that WeKnora sends with every call through it, so the gateway records
+        each call against its build (29 Nov 2026, the call history of each wiki build).
+        release_entry() takes the stamp off when the build ends.
+
+        One build at a time per person (Rowan, 29 Nov 2026): a knowledge base calls the model
+        through the entry, so switching its model or its stamp would change them for a build
+        of theirs still running. in_use(entry_id) -> {instance_id: model} of their unfinished
+        builds through that entry (f/dhr/O2/wiki_store.py builds_in_use); if there is one
+        (other than `build`), this refuses. Callers hold the person's lock
+        (wiki_store.entry_lock) around this and the new build's row, so two builds can't
+        start at once.
+
+        A token this made that is near its end is renewed. new_token() -> (token, valid
+        until); by default a Windmill token for the runner (make_gateway_token)."""
         user = user or runner() or "?"
         new_token = new_token or make_gateway_token
-        label = f"{model['label']} ({user})"
+        label = model_label(user)
         chat = [m for m in self.models() if m.get("type") == "KnowledgeQA"]
         if not self.shared:  # someone's own space: any chat model with that name will do
             found = [m for m in chat if model["id"] in (m.get("name"), m.get("display_name"))]
             if found:
                 return found[0]
         mine = [m for m in chat if (m.get("display_name") or "").endswith(f"({user})")]
-        found = [m for m in mine if m.get("name") == model["id"] and m.get("display_name") == label]
-        if found:
-            entry = found[0]
+        if mine:
+            # Their "Qwen (<user>)" first, then one that goes through the gateway; oldest
+            # first, so the same entry is chosen every time.
+            entry = sorted(
+                mine,
+                key=lambda m: (
+                    m.get("display_name") != label,
+                    "llm-gateway" not in ((m.get("parameters") or {}).get("base_url") or ""),
+                    m.get("created_at") or "",
+                    m.get("id") or "",
+                ),
+            )[0]
+            if in_use is not None:
+                running = {b: m for b, m in dict(in_use(entry["id"])).items() if b != build}
+                if running:
+                    which = ", ".join(f"{b} ({m})" for b, m in sorted(running.items()))
+                    raise WeKnoraError(
+                        f"A wiki build of yours is still running: {which}. Each person runs one"
+                        " build at a time (they share your WeKnora entry, and each call is"
+                        " recorded against the build that made it). Wait until it has finished,"
+                        " or delete it with f/dhr/O2/delete_wiki."
+                    )
             params = entry.get("parameters") or {}
-            if (params.get("context_window"), params.get("max_concurrency")) != (
-                model["context_window"],
-                model["concurrency"],
-            ):
-                entry = self._fit_entry(entry, model, label)
+            headers = dict(params.get("custom_headers") or {})
+            if build:
+                headers[BUILD_HEADER] = build
+            if (
+                entry.get("name"),
+                entry.get("display_name"),
+                params.get("context_window"),
+                params.get("max_concurrency"),
+                params.get("custom_headers") or {},
+            ) != (model["id"], label, model["context_window"], model["concurrency"], headers):
+                changed = headers != (params.get("custom_headers") or {})
+                entry = self._fit_entry(entry, model, label, headers=headers if changed else None)
             until = VALID_UNTIL.search(entry.get("description") or "")
             if until and date.fromisoformat(until.group(1)) - date.today() < timedelta(
                 days=RENEW_DAYS
@@ -264,20 +323,6 @@ class WeKnora:
                     entry, model, label, self._describe(model) + _token_note(new_until)
                 )
             return entry
-        template = sorted(
-            mine,  # an entry of theirs already carries their own token
-            key=lambda m: (
-                "llm-gateway" not in ((m.get("parameters") or {}).get("base_url") or ""),
-                m.get("display_name") != model_label(user),
-            ),
-        )
-        if template:
-            copy = _data(
-                self.request(
-                    "POST", f"/models/{template[0]['id']}/copy", json={"display_name": label}
-                )
-            )
-            return self._fit_entry(copy, model, label, template[0].get("description"))
         try:
             token, until = new_token()
         except Exception as error:  # noqa: BLE001 - say what to do instead
@@ -286,11 +331,12 @@ class WeKnora:
                 " Instead add one entry yourself in the team space: Settings > Models > Add"
                 f" Model, chat, provider Custom (OpenAI-compatible), base URL {GATEWAY_URL},"
                 " your own Windmill token as the API key, model name default, display name"
-                f" {model_label(user)!r}. The pipeline copies it for each model."
+                f" {model_label(user)!r}. The pipeline points it at each build's model."
             ) from error
         made = self.request(
             "POST",
             "/models",
+            retries=0,  # a retry after a lost answer could make a second entry
             json={
                 "name": model["id"],
                 "display_name": label,
@@ -303,6 +349,7 @@ class WeKnora:
                     "provider": "generic",  # WeKnora's "Custom (OpenAI-compatible)"
                     "context_window": model["context_window"],
                     "max_concurrency": model["concurrency"],
+                    **({"custom_headers": {BUILD_HEADER: build}} if build else {}),
                 },
             },
         )
@@ -315,20 +362,60 @@ class WeKnora:
             " Made by f/dhr/O2/check_setup."
         )
 
-    def _fit_entry(
-        self, entry: dict, model: dict, label: str, description: str | None = None
-    ) -> dict:
-        """Names `entry` after the gateway model and sets its context window and background
-        concurrency. Its API key (the person's token) is kept: WeKnora never changes a
-        stored key through this call. The description is kept unless one is given."""
+    def release_entry(self, entry_id: str | None, build: str) -> bool:
+        """Takes `build`'s stamp (BUILD_HEADER) off a model entry when the build ends, so
+        later calls through it (a question asked in WeKnora, say) aren't recorded against
+        it. Leaves a newer build's stamp alone. False if there was nothing to take off."""
+        if not entry_id:
+            return False
+        try:
+            entry = _data(self.request("GET", f"/models/{entry_id}"))
+        except WeKnoraError as error:
+            if "answered 404" in str(error):
+                return False
+            raise
         params = dict(entry.get("parameters") or {})
+        headers = dict(params.get("custom_headers") or {})
+        if headers.get(BUILD_HEADER) != build:
+            return False
+        headers.pop(BUILD_HEADER)
+        params["custom_headers"] = headers
+        body = {
+            "name": entry.get("name"),
+            "display_name": entry.get("display_name"),
+            "description": entry.get("description") or "",
+            "parameters": params,
+            "source": entry.get("source") or "remote",
+            "type": entry.get("type") or "KnowledgeQA",
+        }
+        self.request("PUT", f"/models/{entry_id}", json=body)
+        return True
+
+    def _fit_entry(
+        self,
+        entry: dict,
+        model: dict,
+        label: str,
+        description: str | None = None,
+        headers: dict | None = None,
+    ) -> dict:
+        """Points `entry` at the gateway model: its model name, display name `label`,
+        context window and background concurrency. Its API key (the person's token) is kept:
+        WeKnora never changes a stored key through this call. Unless a description is given,
+        it is rewritten to name the model (keeping the token's end date). headers, if given,
+        become its custom headers (else they are kept)."""
+        params = dict(entry.get("parameters") or {})
+        if headers is not None:
+            params["custom_headers"] = headers
         params["context_window"] = model["context_window"]
         params["max_concurrency"] = model["concurrency"]
         if isinstance(params.get("spec"), dict) and params["spec"].get("context_window"):
             params["spec"] = {**params["spec"], "context_window": model["context_window"]}
-        description = description or entry.get("description") or self._describe(model)
-        if not VALID_UNTIL.search(description) and "NarraTrace LLM gateway" not in description:
-            description = self._describe(model)
+        if description is None:  # name the chosen model, keeping the token's end date
+            until = VALID_UNTIL.search(entry.get("description") or "")
+            description = self._describe(model) + (
+                _token_note(date.fromisoformat(until.group(1))) if until else ""
+            )
         body = {
             "name": model["id"],
             "display_name": label,

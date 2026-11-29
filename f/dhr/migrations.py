@@ -1346,4 +1346,37 @@ BEGIN
 END $$;
 """,
     ),
+    (
+        "018_model_calls",
+        """
+-- O2: every model call each wiki build made (29 Nov 2026), from the LLM gateway's record
+-- (GET /calls). WeKnora tags a build's calls with its instance_id (X-NarraTrace-Build, from
+-- the person's model entry: f/dhr/weknora.py); check_wiki copies them here at every check.
+-- Builds from before then are matched by person, model and time instead
+-- (f/dhr/O2/model_calls). A summary per call only: no prompts or answers.
+CREATE TABLE wiki.model_calls (
+    instance_id       text NOT NULL REFERENCES wiki.instances ON DELETE CASCADE,
+    call_id           text NOT NULL,                 -- the gateway's id for the call
+    at                timestamptz NOT NULL,          -- when it was sent
+    model             text,                          -- the gateway's key, e.g. qwen-27b-bf16
+    purpose           text,                          -- the wiki step (gateway/purposes.py)
+    status            text NOT NULL,                 -- ok, error, timeout
+    error             text,
+    seconds           real,                          -- waiting + answering
+    prompt_tokens     integer NOT NULL DEFAULT 0,
+    completion_tokens integer NOT NULL DEFAULT 0,
+    run_id            text,                          -- the model job on Blythe
+    matched           text NOT NULL DEFAULT 'tag',   -- tag (exact), time, or time-shared
+    PRIMARY KEY (instance_id, call_id)
+);
+CREATE INDEX ON wiki.model_calls (instance_id, at);
+
+DO $$
+BEGIN
+    IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'wiki_agent') THEN
+        GRANT SELECT ON wiki.model_calls TO wiki_agent;
+    END IF;
+END $$;
+""",
+    ),
 ]

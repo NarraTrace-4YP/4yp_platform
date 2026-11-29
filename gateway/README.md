@@ -59,7 +59,13 @@ Then `f/dhr/llm.py`'s `client()` and `chat_model()` work as they do in Windmill.
 
 Refused rather than ignored: streaming, `n` above 1, log-probabilities, frequency/presence
 penalties, images, and forcing a particular tool. `GET /v1/models` names the model;
-`GET /status` shows your job and waiting calls; `GET /usage` your calls and tokens so far.
+`GET /status` shows your job and waiting calls; `GET /usage` your calls and tokens so far;
+`GET /calls` your calls one by one (`?build=<instance_id>`, `?model=`, `?since=`/`?until=` in
+Unix seconds), each with its wiki build (the `X-NarraTrace-Build` header, which WeKnora
+sends from your model entry while a build runs), its step (`gateway/purposes.py`, or the
+`X-NarraTrace-Purpose` header our own code sends), outcome (ok, error, timeout), tokens,
+seconds and Blythe job. Every call is recorded in the gateway's `usage.jsonl`, failed ones
+too (since 29 Nov 2026), but never its prompt or answer.
 
 ## What to expect
 

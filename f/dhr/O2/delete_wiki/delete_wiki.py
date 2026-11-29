@@ -49,7 +49,7 @@ from ...db import apply_migrations, connect
 from ...llm import gateway_status
 from ...weknora import WeKnora
 from ..kgraph import GraphUnavailable, delete_graph
-from ..wiki_store import get_instance, runner
+from ..wiki_store import get_instance, release_build, runner
 
 COUNTS_SQL = """
 SELECT (SELECT count(*) FROM wiki.documents WHERE instance_id = %(i)s),
@@ -146,10 +146,12 @@ def main(instance_id: str, confirm: str = "", stop_model_job: bool = True):
 
     flow = stop_flow(flow_job)
     kb_id = build["kb_id"]
+    wk = WeKnora()
+    release_build(wk, build)  # its owner's WeKnora entry is free for their next build
     if kb_id:
         weknora = (
             "deleted the knowledge base"
-            if WeKnora().delete_knowledge_base(kb_id)
+            if wk.delete_knowledge_base(kb_id)
             else "the knowledge base was already gone"
         )
         try:

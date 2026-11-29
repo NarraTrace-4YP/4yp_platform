@@ -12,9 +12,14 @@ Checks, as the person running it: the chosen model is one the LLM gateway serves
 catalogue, gateway/sessions.py MODELS; "default" is the gateway's default), the WeKnora key
 works (the team space's, f/dhr/weknora_api_key), every knowledge-base setting is allowed
 (f/dhr/O2/kb_settings.py), WeKnora's graph database is on when the knowledge graph is
-wanted, and the chosen reviews are in the database, grouped by O1. It makes this person's
-WeKnora entry for the chosen model if they have none yet (copied from their own entry, so
-it carries their token: f/dhr/weknora.py). Starts nothing on Blythe.
+wanted, and the chosen reviews are in the database, grouped by O1. It points this person's
+one WeKnora entry, "Qwen (<username>)", at the chosen model (made if they have none; never
+copied: f/dhr/weknora.py), and stops if a build of theirs is still running (one at a time,
+29 Nov 2026: they share the entry, and each call is recorded against its build). Starts
+nothing on Blythe.
+
+Fix (29 Nov 2026, problem "duplicate WeKnora model entries"): this used to copy a new WeKnora
+entry for each model chosen. Solution: one entry per person, switched to each build's model.
 
 Returns the WeKnora model id the later steps use, each review's size, how many reviews are
 longer than WeKnora's wiki reads (it uses only the first 32,768 characters of each file;
@@ -29,6 +34,7 @@ from ...llm import model_info
 from ...weknora import WeKnora, WeKnoraError
 from ..kb_settings import WEKNORA_WIKI_READ_LIMIT, check_settings
 from ..reviews import check_choices, choose_reviews, review_file
+from ..wiki_store import builds_in_use, entry_lock, runner
 
 
 def main(
@@ -63,7 +69,15 @@ def main(
         graph_instructions,
     )
     wk = WeKnora()
-    entry = wk.model_entry(chosen_model)
+    with connect() as conn:
+        apply_migrations(conn)
+        with conn.transaction():  # the runner's one WeKnora entry (f/dhr/weknora.py)
+            entry_lock(conn, runner())
+            entry = wk.model_entry(
+                chosen_model,
+                user=runner(),
+                in_use=lambda entry_id: builds_in_use(conn, runner(), entry_id),
+            )
     graph_database = wk.graph_database()
     if knowledge_graph and graph_database.lower() != "neo4j":
         raise WeKnoraError(

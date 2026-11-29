@@ -49,7 +49,9 @@ def main(instance_id: str):
                 f" (model={model}), then run this again."
             )
         kb_id = build["kb_id"]
-        result = english_folders(wk, kb_id, ask=lambda prompt: ask_model(prompt, model))
+        result = english_folders(
+            wk, kb_id, ask=lambda prompt: ask_model(prompt, model, instance_id)
+        )
         if result["renamed"] or result["merged"]:
             stats = conn.execute(
                 "SELECT stats FROM wiki.instances WHERE instance_id = %s", (instance_id,)

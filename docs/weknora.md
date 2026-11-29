@@ -31,20 +31,30 @@ WeKnora calls the model through the LLM gateway (`gateway/README.md`), using you
 Windmill token. Each call then runs on your own Blythe account, so first make sure your
 Blythe variables are set up and `f/dhr/tools/blythe_check` passes.
 
-There is nothing to add by hand. The first time you build a wiki with a model, the O2
-pipeline's `check_setup` makes your entry for it in the team space: model name = the
-gateway's key (e.g. `qwen-27b-bf16`), display name e.g. `Qwen3.8 27B BF16 (<you>)`, base
-URL `http://llm-gateway:8000/v1`, the model's context window and background concurrency,
-and as API key a Windmill token made for you for this (valid a year; the pipeline renews it
-a month before it ends; you can see or delete it in Windmill under Account settings →
-Tokens). Choosing a model is the pipeline's `model` input (the gateway's list:
-`gateway/README.md`, "Models").
+Each person has **one** model entry in the team space, `Qwen (<you>)`, used by all of
+their builds. There is nothing to add by hand: if you have none, the O2 pipeline's
+`check_setup` makes it, with base URL `http://llm-gateway:8000/v1` and as API key a Windmill
+token made for you for this (valid a year; the pipeline renews it a month before it ends;
+you can see or delete it in Windmill under Account settings → Tokens). Each build then
+switches it to the model chosen (the pipeline's `model` input; the gateway's list:
+`gateway/README.md`, "Models"): model name = the gateway's key (e.g. `qwen-27b-bf16`), the
+model's context window and background concurrency. Nothing is ever copied.
 
-If you already have an entry of your own named `... (<your Windmill username>)`, it is
-copied instead, with its token. If Windmill won't make the token, `check_setup` says so;
-then add one chat model yourself (Custom (OpenAI-compatible), that base URL, your Windmill
-token as the API key, model name `default`, display name `Qwen (<you>)`) and it is copied
-for each model.
+You run **one wiki build at a time**. Your builds share that one entry, and each build
+stamps its id on it (an `X-NarraTrace-Build` header WeKnora sends with every model call), so
+each call is recorded against the build that made it (see "Model call history" below). A
+new build while one of yours is still running stops at `check_setup` and says which. Wait
+for it to finish, or delete it with `f/dhr/O2/delete_wiki`. A build whose pipeline was
+cancelled still counts as running until you delete it.
+
+If you already made `Qwen (<you>)` yourself, it is the one used, with your own token. If
+Windmill won't make the token, `check_setup` says so; then add that one chat model yourself
+(Custom (OpenAI-compatible), that base URL, your Windmill token as the API key, model name
+`default`, display name `Qwen (<you>)`).
+
+Entries the pipeline made per model before 29 Nov (e.g. `Qwen3.8 27B BF16 (<you>)`) are
+left alone, because wikis built before then still use them. Delete one in WeKnora only once
+no wiki you want to keep uses it.
 
 Start the model first (run `f/dhr/tools/llm_chat` and wait for an answer). Its first
 request otherwise waits for SLURM to give it a GPU and for the model to load. That takes
@@ -130,6 +140,21 @@ docker compose restart weknora-frontend
 ```
 
 `compose.yaml` now restarts it by itself whenever `docker compose up` restarts `weknora-app`.
+
+## Model call history
+
+Every model call is recorded by the LLM gateway (`GET /calls`, `gateway/README.md`): when it
+was sent, which wiki build it was for, which step of the wiki build it was (writing a page,
+filing pages into folders, extracting the knowledge graph... `gateway/purposes.py` tells
+them apart by WeKnora's prompts), tokens in and out, how long it took, the model job on
+Blythe, and whether it was answered, failed or timed out. Not the prompts or answers.
+
+While a build runs, `check_wiki` copies its calls into `wiki.model_calls` at every check,
+and the O2 app's **Wikis** tab shows them under the build: totals per wiki step and the
+calls themselves. For a build from before 29 Nov 2026 (no stamp), its creator can run
+`f/dhr/O2/model_calls` with its `instance_id`: calls are then matched by who ran it, its
+model and when it ran, and the app says so. Only answered calls were recorded before then,
+without the step.
 
 ## Watching the model calls
 
