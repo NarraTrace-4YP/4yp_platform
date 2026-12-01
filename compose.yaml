@@ -397,10 +397,9 @@ services:
       NEO4J_server_default__advertised__address: neo4j.${DOMAIN}
       NEO4J_server_bolt_advertised__address: neo4j.${DOMAIN}:${HTTPS_HOST_PORT:-443}
       # Neo4j Browser remembers the login in each person's web browser and reconnects by
-      # itself on every later visit (Rowan, 1 Dec 2026). These are Neo4j's defaults, set
-      # here so they stay that way. The first visit asks once for the team login.
-      NEO4J_browser_retain__connection__credentials: "true"
-      NEO4J_browser_credential__timeout: "0"
+      # itself on later visits, by default. Don't set the old browser.* settings here
+      # (browser.retain_connection_credentials, browser.credential_timeout): this Neo4j
+      # doesn't know them and refuses to start (seen 1 Dec 2026, after PR #94).
     volumes:
       - weknora-neo4j-data:/data
     mem_limit: 2560m
