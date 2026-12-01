@@ -89,8 +89,9 @@ export default function WikisTab({ builds, build, onChoose }: Props) {
   )
 }
 
-// WeKnora's wiki builder reads this many characters of each file (f/dhr/O2/kb_settings.py).
-const WIKI_READ_LIMIT = 32768
+// WeKnora's wiki builder reads this many characters of each file (f/dhr/O2/kb_settings.py;
+// 32,768 before our patched WeKnora image of 1 Dec 2026, so older builds read less).
+const WIKI_READ_LIMIT = 300000
 
 function BuildDetail({ build }: { build: Build }) {
   const types = Object.entries(build.pages_by_type).sort((a, b) => b[1] - a[1])

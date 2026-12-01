@@ -4,3 +4,5 @@ uvicorn==0.54.0
 httpx==0.28.1
 paramiko==5.1.0
 pyotp==2.12.1
+# The copy of each person's Blythe set-up behind their gateway key is encrypted (keys.py).
+cryptography==50.0.2

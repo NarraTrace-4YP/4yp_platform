@@ -25,20 +25,20 @@ WeKnora login.
 The first admin in `team.txt` is WeKnora's system admin. They can reset passwords and
 disable accounts from WeKnora's own admin pages.
 
-## Setting up the model (once per person)
+## The model (nothing to set up)
 
-WeKnora calls the model through the LLM gateway (`gateway/README.md`), using your own
-Windmill token. Each call then runs on your own Blythe account, so first make sure your
-Blythe variables are set up and `f/dhr/tools/blythe_check` passes.
+You don't set anything up in WeKnora. The only thing you need is your Blythe set-up in
+Windmill: check it with `f/dhr/tools/blythe_check`. Then run the O2 pipeline.
 
-Each person has **one** model entry in the team space, `Qwen (<you>)`, used by all of
-their builds. There is nothing to add by hand: if you have none, the O2 pipeline's
-`check_setup` makes it, with base URL `http://llm-gateway:8000/v1` and as API key a Windmill
-token made for you for this (valid a year; the pipeline renews it a month before it ends;
-you can see or delete it in Windmill under Account settings → Tokens). Each build then
-switches it to the model chosen (the pipeline's `model` input; the gateway's list:
-`gateway/README.md`, "Models"): model name = the gateway's key (e.g. `qwen-27b-bf16-graphs`), the
-model's context window and background concurrency. Nothing is ever copied.
+How it works: WeKnora calls the model through the LLM gateway (`gateway/README.md`), and
+each call runs on your own Blythe account. Each person has **one** model entry in the team
+space, `Qwen (<you>)`, used by all of their builds. The pipeline's first step makes it if
+you have none and, at every build, points it at the model chosen (the pipeline's `model`
+input: model name = the gateway's key, e.g. `qwen-27b-bf16-graphs`, with its context
+window and background concurrency) and sets its API key to your **gateway key**
+(`ntk_<you>_...`). The gateway hands that key out to your own Windmill run, and it does
+nothing but call the gateway as you. Behind it the gateway keeps an encrypted copy of your
+Blythe set-up, refreshed at every build (`gateway/keys.py`). No Windmill token is made.
 
 You run **one wiki build at a time**. Your builds share that one entry, and each build
 stamps its id on it (an `X-NarraTrace-Build` header WeKnora sends with every model call), so
@@ -47,20 +47,18 @@ new build while one of yours is still running stops at `check_setup` and says wh
 for it to finish, or delete it with `f/dhr/O2/delete_wiki`. A build whose pipeline was
 cancelled still counts as running until you delete it.
 
-If you already made `Qwen (<you>)` yourself, it is the one used, with your own token. If
-Windmill won't make the token, `check_setup` says so; then add that one chat model yourself
-(Custom (OpenAI-compatible), that base URL, your Windmill token as the API key, model name
-`default`, display name `Qwen (<you>)`).
+If you made `Qwen (<you>)` yourself before 1 Dec 2026, or the pipeline made it with a
+Windmill token, your next build switches its API key to your gateway key. You can then
+delete the old token in Windmill (Account settings → Tokens, "NarraTrace WeKnora model
+entries").
 
 Entries the pipeline made per model before 29 Nov (e.g. `Qwen3.8 27B BF16 (<you>)`) are
 left alone, because wikis built before then still use them. Delete one in WeKnora only once
 no wiki you want to keep uses it.
 
-Start the model first (run `f/dhr/tools/llm_chat` and wait for an answer). Its first
-request otherwise waits for SLURM to give it a GPU and for the model to load. That takes
-minutes, and WeKnora's "test connection" button gives up after 30 seconds. If the test still
-times out, save the model anyway: the wiki is built in the background, which waits much
-longer.
+WeKnora's "test connection" button on your entry gives up after 30 seconds, while a model
+that isn't running takes minutes to start. The pipeline starts the model and waits for it
+itself, so you never need that button.
 
 ## Making a wiki
 
@@ -77,9 +75,18 @@ A knowledge base belongs to the space it was made in. Everyone starts with a per
 space. To share one with the team, invite them to your space from its members page.
 
 Each review is uploaded whole, as one Markdown file. WeKnora's wiki builder reads only the
-first 32,768 characters of each file, so for most DHRs the wiki is built from the start of
-the review; `check_setup` reports how many reviews that affects
-(`n_longer_than_wiki_reads`).
+first part of each file. Tencent's version stops at 32,768 characters, which cut most DHRs
+short; since 1 Dec 2026 the server runs our own build of WeKnora (`server/weknora-app`),
+which reads `WEKNORA_WIKI_MAX_CONTENT_CHARS` characters (300,000 in `compose.yaml`).
+`check_setup` reports how many reviews are still longer (`n_longer_than_wiki_reads`).
+
+### Our WeKnora build
+
+`server/weknora-app/narratrace.patch` changes four things compiled into WeKnora v0.9.0
+(`server/weknora-app/README.md` has the details): the read limit above, links across the
+whole wiki rather than one batch at a time, English examples in the folder-planning prompt
+(no more Chinese folder names), and 10 instead of 5 look-alike pages offered when merging
+duplicates. `server/update.sh` builds the image; the first build takes a while.
 
 ## Deleting a wiki
 
@@ -197,8 +204,9 @@ WeKnora's data is the `weknora` database plus the uploaded files in the `weknora
 volume and the graph in the `weknora-neo4j-data` volume. Its secrets are the `WEKNORA_*` settings in `.env`. `server/weknora.sh env` fills
 them in; `setup.sh` and `update.sh` run it.
 
-Never change `WEKNORA_AES_KEY`. It encrypts the API keys saved in WeKnora, including
-everyone's Windmill token, and those can't be read without it.
+Never change `WEKNORA_AES_KEY`. It encrypts the API keys saved in WeKnora (everyone's
+gateway key), and those can't be read without it. If it is lost, every build sets the keys
+again.
 
 Together these services are limited to about 4 GB of memory (Neo4j's 1 GB included). Check `docker stats` after the
 first big upload.

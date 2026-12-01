@@ -85,6 +85,13 @@ too (since 29 Nov 2026), but never its prompt or answer.
 - `app.py`: the web app. The API key is a Windmill token; the gateway asks Windmill who it
   belongs to, then reads that person's own Blythe variables with the same token (Windmill
   only lets a token read its owner's variables). It only ever acts as the token's owner.
+- `keys.py`: gateway keys (`ntk_<user>_<signature>`), the API key of each person's WeKnora
+  entry (1 Dec 2026, so nobody has to make a Windmill token for WeKnora). `POST /keys`,
+  called with your own Windmill token (the O2 pipeline does it at every build), returns
+  yours and stores an encrypted copy of your Blythe variables, which calls made with the key
+  use. The secret behind the keys is made once, in the gateway's volume
+  (`/data/keys/secret`); deleting it and restarting the gateway cancels every key, and the
+  next build of each person makes a new one.
 - `sessions.py`: one session per person: their Blythe login (one 2FA code, kept open with
   keep-alives), their `llm_serve` job, batching, and reading the job's `events.log`. A job
   that ends with calls waiting (time limit, cancelled) is replaced and the calls sent again.

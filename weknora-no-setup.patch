@@ -1,0 +1,1555 @@
+diff --git a/.github/workflows/weknora.yml b/.github/workflows/weknora.yml
+new file mode 100644
+index 0000000..b55c64d
+--- /dev/null
++++ b/.github/workflows/weknora.yml
+@@ -0,0 +1,40 @@
++# Our WeKnora build (server/weknora-app): applies narratrace.patch to a clean copy of the
++# WeKnora version the Dockerfile names, builds the program and runs the wiki tests. Runs only
++# when that folder changes, so other pull requests aren't slowed down. Merge a change to the
++# patch only once this passes: the server builds the same code in server/update.sh.
++name: WeKnora patch
++
++on:
++  pull_request:
++    paths: ["server/weknora-app/**", ".github/workflows/weknora.yml"]
++  push:
++    branches: [main]
++    paths: ["server/weknora-app/**", ".github/workflows/weknora.yml"]
++  workflow_dispatch:
++
++jobs:
++  build:
++    name: WeKnora patch builds and passes the wiki tests
++    runs-on: ubuntu-24.04
++    steps:
++      - uses: actions/checkout@v5
++      - name: Clean WeKnora at the Dockerfile's version, with our patch
++        run: |
++          version=$(sed -n 's/^ARG WEKNORA_VERSION=//p' server/weknora-app/Dockerfile)
++          git clone --depth 1 --branch "$version" https://github.com/Tencent/WeKnora.git weknora
++          git -C weknora apply "$PWD/server/weknora-app/narratrace.patch"
++      - uses: actions/setup-go@v6
++        with:
++          go-version-file: weknora/go.mod
++          cache-dependency-path: weknora/go.sum
++      - name: gofmt
++        working-directory: weknora
++        run: test -z "$(gofmt -l internal/agent internal/application/service)"
++      # Without the anydoc tag (the Rust document parser), which the patch doesn't touch:
++      # the Docker build on the server links it as Tencent's image does.
++      - name: Build
++        working-directory: weknora
++        run: CGO_ENABLED=1 go build -o /tmp/WeKnora ./cmd/server
++      - name: Wiki tests
++        working-directory: weknora
++        run: go test ./internal/agent/ ./internal/application/service/ -run 'Wiki|Linkify|Taxonomy|Dedup|Fresh'
+diff --git a/compose.yaml b/compose.yaml
+index 2af87ff..8c7726a 100644
+--- a/compose.yaml
++++ b/compose.yaml
+@@ -193,8 +193,9 @@ services:
+ 
+   # The LLM gateway: an OpenAI-style API to the model on Blythe, for the team's code
+   # (gateway/README.md). Each call runs on the caller's own Blythe account, found from their
+-  # Windmill token. Only reachable inside the server: Windmill scripts use
+-  # http://llm-gateway:8000/v1, laptops an SSH tunnel to 127.0.0.1:8100. Never public.
++  # Windmill token (or, for WeKnora, their gateway key: gateway/keys.py). Only reachable
++  # inside the server: Windmill scripts use http://llm-gateway:8000/v1, laptops an SSH tunnel
++  # to 127.0.0.1:8100. Never public.
+   llm-gateway:
+     build:
+       context: .
+@@ -219,7 +220,8 @@ services:
+   # uploaded reviews into linked entity, concept and summary pages with a graph view.
+   # Public at weknora.<DOMAIN> through Caddy, with the logins server/team.sh makes (new
+   # sign-ups are blocked in the Caddyfile). Its models are added by each person on its
+-  # website, pointing at the LLM gateway with their own Windmill token. See docs/weknora.md.
++  # website, pointing at the LLM gateway with their own gateway key (made by the O2 pipeline:
++  # gateway/keys.py). See docs/weknora.md.
+   # To upgrade, change v0.9.0 on all three images together.
+   #
+   # Creates WeKnora's own database and login inside the shared Postgres, then exits. It
+@@ -268,7 +270,10 @@ services:
+       start_period: 60s
+ 
+   weknora-app:
+-    image: wechatopenai/weknora-app:v0.9.0
++    # Tencent's v0.9.0 with our patch compiled in (server/weknora-app: Dockerfile, README.md,
++    # narratrace.patch). The first build after merging takes a while; later ones are cached.
++    build: ./server/weknora-app
++    image: narratrace/weknora-app:v0.9.0-nt1
+     restart: unless-stopped
+     environment:
+       GIN_MODE: release
+@@ -276,6 +281,12 @@ services:
+       TZ: Europe/London
+       # Wiki pages, summaries and questions are written in English.
+       WEKNORA_LANGUAGE: en-US
++      # Fix (1 Dec 2026): how many characters of each review the wiki reads (our patch;
++      # Tencent's fixed 32,768 cut most DHRs short). 300,000 characters is about 75,000
++      # tokens, which leaves room in the model's 131,072-token window for WeKnora's own
++      # instructions and its 32,768-token reply allowance. Raise it only with a bigger window,
++      # or the model server refuses the call. f/dhr/O2/kb_settings.py repeats the number.
++      WEKNORA_WIKI_MAX_CONTENT_CHARS: "300000"
+       # Fix (25 Nov 2026, problem review "O2 builds slow each other down"):
+       # Problem: with several wikis building at once, every build slowed to a crawl, even
+       # though each person's build calls their own model on their own Blythe job.
+diff --git a/docs/weknora.md b/docs/weknora.md
+index 49e5d13..fccd0e2 100644
+--- a/docs/weknora.md
++++ b/docs/weknora.md
+@@ -25,20 +25,20 @@ WeKnora login.
+ The first admin in `team.txt` is WeKnora's system admin. They can reset passwords and
+ disable accounts from WeKnora's own admin pages.
+ 
+-## Setting up the model (once per person)
++## The model (nothing to set up)
+ 
+-WeKnora calls the model through the LLM gateway (`gateway/README.md`), using your own
+-Windmill token. Each call then runs on your own Blythe account, so first make sure your
+-Blythe variables are set up and `f/dhr/tools/blythe_check` passes.
++You don't set anything up in WeKnora. The only thing you need is your Blythe set-up in
++Windmill: check it with `f/dhr/tools/blythe_check`. Then run the O2 pipeline.
+ 
+-Each person has **one** model entry in the team space, `Qwen (<you>)`, used by all of
+-their builds. There is nothing to add by hand: if you have none, the O2 pipeline's
+-`check_setup` makes it, with base URL `http://llm-gateway:8000/v1` and as API key a Windmill
+-token made for you for this (valid a year; the pipeline renews it a month before it ends;
+-you can see or delete it in Windmill under Account settings → Tokens). Each build then
+-switches it to the model chosen (the pipeline's `model` input; the gateway's list:
+-`gateway/README.md`, "Models"): model name = the gateway's key (e.g. `qwen-27b-bf16-graphs`), the
+-model's context window and background concurrency. Nothing is ever copied.
++How it works: WeKnora calls the model through the LLM gateway (`gateway/README.md`), and
++each call runs on your own Blythe account. Each person has **one** model entry in the team
++space, `Qwen (<you>)`, used by all of their builds. The pipeline's first step makes it if
++you have none and, at every build, points it at the model chosen (the pipeline's `model`
++input: model name = the gateway's key, e.g. `qwen-27b-bf16-graphs`, with its context
++window and background concurrency) and sets its API key to your **gateway key**
++(`ntk_<you>_...`). The gateway hands that key out to your own Windmill run, and it does
++nothing but call the gateway as you. Behind it the gateway keeps an encrypted copy of your
++Blythe set-up, refreshed at every build (`gateway/keys.py`). No Windmill token is made.
+ 
+ You run **one wiki build at a time**. Your builds share that one entry, and each build
+ stamps its id on it (an `X-NarraTrace-Build` header WeKnora sends with every model call), so
+@@ -47,20 +47,18 @@ new build while one of yours is still running stops at `check_setup` and says wh
+ for it to finish, or delete it with `f/dhr/O2/delete_wiki`. A build whose pipeline was
+ cancelled still counts as running until you delete it.
+ 
+-If you already made `Qwen (<you>)` yourself, it is the one used, with your own token. If
+-Windmill won't make the token, `check_setup` says so; then add that one chat model yourself
+-(Custom (OpenAI-compatible), that base URL, your Windmill token as the API key, model name
+-`default`, display name `Qwen (<you>)`).
++If you made `Qwen (<you>)` yourself before 1 Dec 2026, or the pipeline made it with a
++Windmill token, your next build switches its API key to your gateway key. You can then
++delete the old token in Windmill (Account settings → Tokens, "NarraTrace WeKnora model
++entries").
+ 
+ Entries the pipeline made per model before 29 Nov (e.g. `Qwen3.8 27B BF16 (<you>)`) are
+ left alone, because wikis built before then still use them. Delete one in WeKnora only once
+ no wiki you want to keep uses it.
+ 
+-Start the model first (run `f/dhr/tools/llm_chat` and wait for an answer). Its first
+-request otherwise waits for SLURM to give it a GPU and for the model to load. That takes
+-minutes, and WeKnora's "test connection" button gives up after 30 seconds. If the test still
+-times out, save the model anyway: the wiki is built in the background, which waits much
+-longer.
++WeKnora's "test connection" button on your entry gives up after 30 seconds, while a model
++that isn't running takes minutes to start. The pipeline starts the model and waits for it
++itself, so you never need that button.
+ 
+ ## Making a wiki
+ 
+@@ -77,9 +75,18 @@ A knowledge base belongs to the space it was made in. Everyone starts with a per
+ space. To share one with the team, invite them to your space from its members page.
+ 
+ Each review is uploaded whole, as one Markdown file. WeKnora's wiki builder reads only the
+-first 32,768 characters of each file, so for most DHRs the wiki is built from the start of
+-the review; `check_setup` reports how many reviews that affects
+-(`n_longer_than_wiki_reads`).
++first part of each file. Tencent's version stops at 32,768 characters, which cut most DHRs
++short; since 1 Dec 2026 the server runs our own build of WeKnora (`server/weknora-app`),
++which reads `WEKNORA_WIKI_MAX_CONTENT_CHARS` characters (300,000 in `compose.yaml`).
++`check_setup` reports how many reviews are still longer (`n_longer_than_wiki_reads`).
++
++### Our WeKnora build
++
++`server/weknora-app/narratrace.patch` changes four things compiled into WeKnora v0.9.0
++(`server/weknora-app/README.md` has the details): the read limit above, links across the
++whole wiki rather than one batch at a time, English examples in the folder-planning prompt
++(no more Chinese folder names), and 10 instead of 5 look-alike pages offered when merging
++duplicates. `server/update.sh` builds the image; the first build takes a while.
+ 
+ ## Deleting a wiki
+ 
+@@ -197,8 +204,9 @@ WeKnora's data is the `weknora` database plus the uploaded files in the `weknora
+ volume and the graph in the `weknora-neo4j-data` volume. Its secrets are the `WEKNORA_*` settings in `.env`. `server/weknora.sh env` fills
+ them in; `setup.sh` and `update.sh` run it.
+ 
+-Never change `WEKNORA_AES_KEY`. It encrypts the API keys saved in WeKnora, including
+-everyone's Windmill token, and those can't be read without it.
++Never change `WEKNORA_AES_KEY`. It encrypts the API keys saved in WeKnora (everyone's
++gateway key), and those can't be read without it. If it is lost, every build sets the keys
++again.
+ 
+ Together these services are limited to about 4 GB of memory (Neo4j's 1 GB included). Check `docker stats` after the
+ first big upload.
+diff --git a/f/dhr/O2/app.raw_app/Overview.tsx b/f/dhr/O2/app.raw_app/Overview.tsx
+index 75214be..73331c8 100644
+--- a/f/dhr/O2/app.raw_app/Overview.tsx
++++ b/f/dhr/O2/app.raw_app/Overview.tsx
+@@ -74,11 +74,9 @@ export default function Overview() {
+         <p>Each review goes in as Markdown, built from O1 rather than the raw PDF text:</p>
+         <ul>
+           <li>
+-            <strong>In parts.</strong> WeKnora’s wiki reads only the first 32,768 characters of
+-            a file, and almost every review is longer (about 120,000 characters is typical), so
+-            each review is cut at its headings into files of at most 30,000 characters. Each part
+-            names its review, which part it is, and the section and template section it
+-            continues, so it reads on its own.
++            <strong>Whole.</strong> Each review is one file. Our own build of WeKnora reads up to
++            300,000 characters of it (Tencent’s version stopped at 32,768, which cut most
++            reviews short; builds before 1 December 2026 read only that much).
+           </li>
+           <li>
+             <strong>O1’s section hierarchy.</strong> Every heading at its own depth, then its
+@@ -137,17 +135,10 @@ export default function Overview() {
+             Check your Blythe set-up with <code>f/dhr/tools/blythe_check</code>.
+           </li>
+           <li>
+-            Join the team’s WeKnora space. Every wiki is built there, reached with the shared key{' '}
+-            <code>f/dhr/weknora_api_key</code>, so everyone can open every build.
+-          </li>
+-          <li>
+-            In that space, add your own entry for the team model (Settings → Models → Add Model,
+-            chat, source API): provider Custom (OpenAI-compatible), base URL{' '}
+-            <code>http://llm-gateway:8000/v1</code>, your own Windmill token as the API key, model
+-            name <code>default</code>, display name{' '}
+-            <code>Qwen (&lt;your Windmill username&gt;)</code>, context window 131072. Each build
+-            sets the rest. The flow uses only the entry with your name, so your builds run on your
+-            own Blythe account and never on someone else’s.
++            Nothing to set up in WeKnora. The flow makes your own model entry there,{' '}
++            <code>Qwen (&lt;your Windmill username&gt;)</code>, and keeps it up to date, so your
++            builds run on your own Blythe account and never on someone else’s. Every wiki is
++            built in the team’s shared WeKnora space, so everyone can open every build.
+           </li>
+           <li>
+             Run <code>f/dhr/O2/pipeline</code>. Start with the 10 pilot reviews.
+diff --git a/f/dhr/O2/app.raw_app/WikisTab.tsx b/f/dhr/O2/app.raw_app/WikisTab.tsx
+index 4261d96..72d5a43 100644
+--- a/f/dhr/O2/app.raw_app/WikisTab.tsx
++++ b/f/dhr/O2/app.raw_app/WikisTab.tsx
+@@ -89,8 +89,9 @@ export default function WikisTab({ builds, build, onChoose }: Props) {
+   )
+ }
+ 
+-// WeKnora's wiki builder reads this many characters of each file (f/dhr/O2/kb_settings.py).
+-const WIKI_READ_LIMIT = 32768
++// WeKnora's wiki builder reads this many characters of each file (f/dhr/O2/kb_settings.py;
++// 32,768 before our patched WeKnora image of 1 Dec 2026, so older builds read less).
++const WIKI_READ_LIMIT = 300000
+ 
+ function BuildDetail({ build }: { build: Build }) {
+   const types = Object.entries(build.pages_by_type).sort((a, b) => b[1] - a[1])
+diff --git a/f/dhr/O2/check_setup/check_setup.py b/f/dhr/O2/check_setup/check_setup.py
+index 0d82d9d..332ad7d 100644
+--- a/f/dhr/O2/check_setup/check_setup.py
++++ b/f/dhr/O2/check_setup/check_setup.py
+@@ -22,8 +22,8 @@ Fix (29 Nov 2026, problem "duplicate WeKnora model entries"): this used to copy
+ entry for each model chosen. Solution: one entry per person, switched to each build's model.
+ 
+ Returns the WeKnora model id the later steps use, each review's size, how many reviews are
+-longer than WeKnora's wiki reads (it uses only the first 32,768 characters of each file;
+-each review is uploaded whole, as one file), and a rough count of the model calls the build
++longer than WeKnora's wiki reads (it uses only the first WEKNORA_WIKI_READ_LIMIT characters
++of each file, 300,000 since 1 Dec 2026; each review is uploaded whole, as one file), and a rough count of the model calls the build
+ will make.
+ """
+ 
+@@ -114,7 +114,7 @@ def main(
+         "n_reviews": len(chosen),
+         "n_files": n_files,
+         "total_chars": total,
+-        # WeKnora's wiki builder uses only the first 32,768 characters of these reviews.
++        # WeKnora's wiki builder uses only the first WEKNORA_WIKI_READ_LIMIT characters of these.
+         "n_longer_than_wiki_reads": sum(1 for s in sizes if not s["wiki_reads_all"]),
+         # Rough: WeKnora's chunks are cut at sentence and heading ends, so counts vary.
+         "estimate": {
+diff --git a/f/dhr/O2/kb_settings.py b/f/dhr/O2/kb_settings.py
+index bd3a519..d806655 100644
+--- a/f/dhr/O2/kb_settings.py
++++ b/f/dhr/O2/kb_settings.py
+@@ -10,10 +10,10 @@ What can change (flow inputs, all optional; the defaults are WeKnora's own unles
+ 
+ Each review is uploaded whole, as one file. Splitting reviews into parts (part_chars, 25 Nov
+ 2026) was taken out again the same day (Rowan: not a good idea; see f/dhr/O2/reviews.py).
+-WeKnora v0.9.0's wiki builder reads only the first 32,768 characters of each file
+-(maxContentForWiki, internal/application/service/wiki_ingest.go) and drops the rest, so for
+-most DHRs the wiki is built from the opening part of the review; check_setup says how many
+-reviews that affects.
++WeKnora's wiki builder reads only the first part of each file and drops the rest. Tencent's
++v0.9.0 fixes that at 32,768 characters (maxContentForWiki), which cut most DHRs short; since
++1 Dec 2026 our own WeKnora image (server/weknora-app) reads WEKNORA_WIKI_MAX_CONTENT_CHARS,
++300,000 in compose.yaml. check_setup says how many reviews are still longer than that.
+ 
+ Chunking (chunk_strategy, chunk_size, chunk_overlap, chunk_separators). WeKnora splits every
+ file into chunks. The wiki's extraction step reads a file's chunks joined back together, so
+@@ -52,8 +52,10 @@ from __future__ import annotations
+ from .graph import INSTRUCTIONS as GRAPH_INSTRUCTIONS
+ from .graph import extract_config
+ 
+-# WeKnora's wiki builder reads this many characters of each file and drops the rest.
+-WEKNORA_WIKI_READ_LIMIT = 32_768
++# WeKnora's wiki builder reads this many characters of each file and drops the rest: the
++# server's WEKNORA_WIKI_MAX_CONTENT_CHARS (compose.yaml). Keep the two the same.
++# Fix (1 Dec 2026): was 32,768, Tencent's fixed limit, before our patched WeKnora image.
++WEKNORA_WIKI_READ_LIMIT = 300_000
+ 
+ STRATEGIES = ("auto", "heading", "heuristic", "recursive", "legacy")
+ CHUNK_SIZE_RANGE = (100, 10_000)  # WeKnora's own limits
+diff --git a/f/dhr/llm.py b/f/dhr/llm.py
+index 441047b..2344242 100644
+--- a/f/dhr/llm.py
++++ b/f/dhr/llm.py
+@@ -121,6 +121,15 @@ def gateway_start(model: str = MODEL) -> dict:
+     return _gateway("post", "/start", {"model": model})
+ 
+ 
++def gateway_key() -> str:
++    """Your gateway key (ntk_...), the API key of your WeKnora model entry (1 Dec 2026: it
++    replaces the Windmill token made for each person, which a Windmill job can't make). Asked
++    for with your own Windmill token; the gateway also keeps a fresh copy of your Blythe set-up
++    for the calls WeKnora makes with the key. Raises with the reason (e.g. Blythe variables
++    missing) if it can't."""
++    return _gateway("post", "/keys")["key"]
++
++
+ def gateway_refresh(model: str = MODEL) -> dict:
+     """Your job for one model, asking Blythe first: job_state (llm_serve's: None while queued,
+     then loading, waiting = ready, answering), slurm (SLURM's state and reason, e.g. PENDING /
+diff --git a/f/dhr/weknora.py b/f/dhr/weknora.py
+index 85e66fa..a0cd581 100644
+--- a/f/dhr/weknora.py
++++ b/f/dhr/weknora.py
+@@ -7,18 +7,19 @@ The team works in one shared WeKnora space (Rowan, 24 Nov 2026), reached with th
+ API key, kept in the secret Windmill variable f/dhr/weknora_api_key. Every wiki lives there,
+ so the whole team can open every build in WeKnora.
+ 
+-The model still runs on the account of whoever starts the work: WeKnora calls the LLM
+-gateway with that person's Windmill token as the API key, and the gateway logs in to Blythe
+-as them. Each person has ONE entry, "Qwen (<username>)" (29 Nov 2026; before that the
+-pipeline copied a new entry for every model chosen). WeKnora.model_entry() points it at the
+-model a build chooses: model name = the gateway's key for it (e.g. qwen-27b-bf16-graphs), the
+-model's context window and concurrency. Nobody adds it by hand: if a person has none, it is
+-made with, as API key, a Windmill token made for them for this (valid TOKEN_DAYS days,
+-renewed by the pipeline a month before it ends; they see it in Windmill: Account settings >
+-Tokens). One they made themselves keeps their own token. So a build by markcoding05 on
+-qwen-27b-bf16-graphs uses "Qwen (markcoding05)", switched to qwen-27b-bf16-graphs, which runs on
+-markcoding05's Blythe account, never on someone else's. Because the entry is shared by a
+-person's builds, a build on another model waits until their running ones have finished.
++The model still runs on the account of whoever starts the work. Each person has ONE entry,
++"Qwen (<username>)" (29 Nov 2026), and nobody makes or edits it: WeKnora.model_entry(),
++called at every build, makes it if missing and points it at the model the build chose
++(model name = the gateway's key for it, e.g. qwen-27b-bf16-graphs, with its context window
++and concurrency). Its API key is the person's gateway key (ntk_..., f/dhr/llm.py
++gateway_key, gateway/keys.py), set again at every build, so the gateway knows whose calls
++they are and runs them on that person's Blythe account, never on someone else's.
++
++Fix (1 Dec 2026, Rowan: WeKnora should need no set-up): the API key used to be a Windmill
++token made for each person for a year. A Windmill job can't make one (403), so a newcomer had
++to add their entry by hand, and the token could do anything that person can do in Windmill.
++A gateway key does nothing but call the gateway, and any build can get one. Entries that
++still hold an old Windmill token are switched to the key at their owner's next build.
+ 
+ A personal key in u/<you>/weknora_api_key (an API key from your own space) is still used if
+ the shared one is missing; then any chat model named after the gateway model's key will do.
+@@ -32,51 +33,23 @@ the shared one is missing; then any chat model named after the gateway model's k
+ from __future__ import annotations
+ 
+ import os
+-import re
+ import time
+-from datetime import date, timedelta
+ 
+ BASE_URL = "http://weknora-app:8080/api/v1"
+ KEY_VARIABLE = "weknora_api_key"
+ SHARED_KEY_PATH = f"f/dhr/{KEY_VARIABLE}"
+ TIMEOUT_SECONDS = 120
+ GATEWAY_URL = "http://llm-gateway:8000/v1"  # what WeKnora calls the models through
+-TOKEN_DAYS = 365  # how long the Windmill token in a made entry lasts
+-RENEW_DAYS = 30  # renew it when this close to its end
+-VALID_UNTIL = re.compile(r"valid until (\d{4}-\d{2}-\d{2})")
+ # Sent by WeKnora with every call made through a person's entry while one of their builds
+ # runs, so the LLM gateway can record which build each call was for (29 Nov 2026).
+ BUILD_HEADER = "X-NarraTrace-Build"
+ 
+ 
+-def make_gateway_token() -> tuple[str, date]:
+-    """A new Windmill token for the person running the script, for their WeKnora model
+-    entries (the gateway knows them, and reaches their Blythe variables, by it).
++def gateway_key() -> str:
++    """The runner's gateway key, the API key of their WeKnora entry (f/dhr/llm.py)."""
++    from .llm import gateway_key as ask_gateway
+ 
+-    wmill 1.875 has no module-level create_token (26 Nov 2026): it is the client's, and
+-    older clients lack it, so Windmill's API (POST /users/tokens/create) is the fallback."""
+-    from datetime import datetime, timezone
+-
+-    import wmill
+-
+-    until = date.today() + timedelta(days=TOKEN_DAYS)
+-    client = wmill.Windmill()
+-    make = getattr(client, "create_token", None)
+-    if make is not None:
+-        return make(duration=timedelta(days=TOKEN_DAYS)), until
+-    expires = datetime.now(timezone.utc) + timedelta(days=TOKEN_DAYS)
+-    reply = client.post(
+-        "/users/tokens/create",
+-        json={"label": "NarraTrace WeKnora model entries", "expiration": expires.isoformat()},
+-    )
+-    return reply.text.strip().strip('"'), until
+-
+-
+-def _token_note(until: date) -> str:
+-    return (
+-        f" Its API key is a Windmill token made for you, valid until {until.isoformat()}"
+-        " (Windmill: Account settings > Tokens); the pipeline renews it."
+-    )
++    return ask_gateway()
+ 
+ 
+ class WeKnoraError(RuntimeError):
+@@ -209,11 +182,8 @@ class WeKnora:
+                 raise WeKnoraError(
+                     f"The team's WeKnora space has no model entry of yours: a chat model with"
+                     f" display name {label!r} and model name {name!r} (chat models there:"
+-                    f" {seen}). Add it in the team space: Settings > Models > Add Model, chat,"
+-                    " source API, provider Custom (OpenAI-compatible), base URL"
+-                    " http://llm-gateway:8000/v1, your own Windmill token as the API key, model"
+-                    f" name {name}, display name {label}. Your entry is what makes the work run"
+-                    " on your own Blythe account."
++                    f" {seen}). Run the O2 pipeline (f/dhr/O2/pipeline): its first step makes"
++                    " it. Nothing needs adding in WeKnora by hand."
+                 )
+             return found[0]
+         found = [m for m in chat if name in (m.get("name"), m.get("display_name"))]
+@@ -228,8 +198,8 @@ class WeKnora:
+                 f"WeKnora has no chat model named {name!r} in the space your API key belongs to"
+                 f" (models there: {seen}). Add it in that space's model settings as a chat model"
+                 " (docs/weknora.md: provider Custom (OpenAI-compatible), base URL"
+-                " http://llm-gateway:8000/v1, your Windmill token as the API key), or make the"
+-                " API key in the space that already has it."
++                " http://llm-gateway:8000/v1, your gateway key from f/dhr/llm.py gateway_key as"
++                " the API key), or make the API key in the space that already has it."
+             )
+         return found[0]
+ 
+@@ -237,7 +207,7 @@ class WeKnora:
+         self,
+         model: dict,
+         user: str | None = None,
+-        new_token=None,
++        new_key=None,
+         in_use=None,
+         build: str | None = None,
+     ) -> dict:
+@@ -267,10 +237,12 @@ class WeKnora:
+         (wiki_store.entry_lock) around this and the new build's row, so two builds can't
+         start at once.
+ 
+-        A token this made that is near its end is renewed. new_token() -> (token, valid
+-        until); by default a Windmill token for the runner (make_gateway_token)."""
++        The entry's API key is set to the runner's gateway key every time (1 Dec 2026), which
++        also switches an entry still holding an old Windmill token. new_key() -> the key; by
++        default the runner's own (gateway_key). It fails if their Blythe set-up is
++        incomplete, which the build would need anyway."""
+         user = user or runner() or "?"
+-        new_token = new_token or make_gateway_token
++        new_key = new_key or gateway_key
+         label = model_label(user)
+         chat = [m for m in self.models() if m.get("type") == "KnowledgeQA"]
+         if not self.shared:  # someone's own space: any chat model with that name will do
+@@ -313,26 +285,10 @@ class WeKnora:
+             ) != (model["id"], label, model["context_window"], model["concurrency"], headers):
+                 changed = headers != (params.get("custom_headers") or {})
+                 entry = self._fit_entry(entry, model, label, headers=headers if changed else None)
+-            until = VALID_UNTIL.search(entry.get("description") or "")
+-            if until and date.fromisoformat(until.group(1)) - date.today() < timedelta(
+-                days=RENEW_DAYS
+-            ):
+-                token, new_until = new_token()
+-                self.request("PUT", f"/models/{entry['id']}/credentials", json={"api_key": token})
+-                entry = self._fit_entry(
+-                    entry, model, label, self._describe(model) + _token_note(new_until)
+-                )
++            key = self._key(new_key)
++            self.request("PUT", f"/models/{entry['id']}/credentials", json={"api_key": key})
+             return entry
+-        try:
+-            token, until = new_token()
+-        except Exception as error:  # noqa: BLE001 - say what to do instead
+-            raise WeKnoraError(
+-                f"Couldn't make a Windmill token for your WeKnora model entry ({error})."
+-                " Instead add one entry yourself in the team space: Settings > Models > Add"
+-                f" Model, chat, provider Custom (OpenAI-compatible), base URL {GATEWAY_URL},"
+-                " your own Windmill token as the API key, model name default, display name"
+-                f" {model_label(user)!r}. The pipeline points it at each build's model."
+-            ) from error
++        key = self._key(new_key)
+         made = self.request(
+             "POST",
+             "/models",
+@@ -342,10 +298,10 @@ class WeKnora:
+                 "display_name": label,
+                 "type": "KnowledgeQA",
+                 "source": "remote",
+-                "description": self._describe(model) + _token_note(until),
++                "description": self._describe(model),
+                 "parameters": {
+                     "base_url": GATEWAY_URL,
+-                    "api_key": token,
++                    "api_key": key,
+                     "provider": "generic",  # WeKnora's "Custom (OpenAI-compatible)"
+                     "context_window": model["context_window"],
+                     "max_concurrency": model["concurrency"],
+@@ -355,11 +311,21 @@ class WeKnora:
+         )
+         return _data(made)
+ 
++    @staticmethod
++    def _key(new_key) -> str:
++        try:
++            return new_key()
++        except Exception as error:  # noqa: BLE001 - say what it means
++            raise WeKnoraError(
++                f"Couldn't get your gateway key for your WeKnora model entry ({error}). Check"
++                " your Blythe set-up with f/dhr/tools/blythe_check."
++            ) from error
++
+     @staticmethod
+     def _describe(model: dict) -> str:
+         return (
+             f"{model['model']} through the NarraTrace LLM gateway, on your own Blythe account."
+-            " Made by f/dhr/O2/check_setup."
++            " Made and kept up to date by the O2 pipeline: nothing to change here."
+         )
+ 
+     def release_entry(self, entry_id: str | None, build: str) -> bool:
+@@ -400,10 +366,10 @@ class WeKnora:
+         headers: dict | None = None,
+     ) -> dict:
+         """Points `entry` at the gateway model: its model name, display name `label`,
+-        context window and background concurrency. Its API key (the person's token) is kept:
+-        WeKnora never changes a stored key through this call. Unless a description is given,
+-        it is rewritten to name the model (keeping the token's end date). headers, if given,
+-        become its custom headers (else they are kept)."""
++        context window and background concurrency. Its API key is kept: WeKnora never changes
++        a stored key through this call (model_entry sets it separately). Unless a description
++        is given, it is rewritten to name the model. headers, if given, become its custom
++        headers (else they are kept)."""
+         params = dict(entry.get("parameters") or {})
+         if headers is not None:
+             params["custom_headers"] = headers
+@@ -411,11 +377,8 @@ class WeKnora:
+         params["max_concurrency"] = model["concurrency"]
+         if isinstance(params.get("spec"), dict) and params["spec"].get("context_window"):
+             params["spec"] = {**params["spec"], "context_window": model["context_window"]}
+-        if description is None:  # name the chosen model, keeping the token's end date
+-            until = VALID_UNTIL.search(entry.get("description") or "")
+-            description = self._describe(model) + (
+-                _token_note(date.fromisoformat(until.group(1))) if until else ""
+-            )
++        if description is None:  # name the chosen model
++            description = self._describe(model)
+         body = {
+             "name": model["id"],
+             "display_name": label,
+diff --git a/gateway/README.md b/gateway/README.md
+index 670a0d2..75b2507 100644
+--- a/gateway/README.md
++++ b/gateway/README.md
+@@ -85,6 +85,13 @@ too (since 29 Nov 2026), but never its prompt or answer.
+ - `app.py`: the web app. The API key is a Windmill token; the gateway asks Windmill who it
+   belongs to, then reads that person's own Blythe variables with the same token (Windmill
+   only lets a token read its owner's variables). It only ever acts as the token's owner.
++- `keys.py`: gateway keys (`ntk_<user>_<signature>`), the API key of each person's WeKnora
++  entry (1 Dec 2026, so nobody has to make a Windmill token for WeKnora). `POST /keys`,
++  called with your own Windmill token (the O2 pipeline does it at every build), returns
++  yours and stores an encrypted copy of your Blythe variables, which calls made with the key
++  use. The secret behind the keys is made once, in the gateway's volume
++  (`/data/keys/secret`); deleting it and restarting the gateway cancels every key, and the
++  next build of each person makes a new one.
+ - `sessions.py`: one session per person: their Blythe login (one 2FA code, kept open with
+   keep-alives), their `llm_serve` job, batching, and reading the job's `events.log`. A job
+   that ends with calls waiting (time limit, cancelled) is replaced and the calls sent again.
+diff --git a/gateway/app.py b/gateway/app.py
+index 9691396..ca61f62 100644
+--- a/gateway/app.py
++++ b/gateway/app.py
+@@ -8,6 +8,7 @@ Run with `uvicorn --factory gateway.app:create_app` (gateway/Dockerfile does).
+     GET  /status                your session: your job on Blythe and your waiting calls
+     GET  /usage                 your calls and tokens so far
+     GET  /calls                 your calls one by one (?build=... for one wiki build)
++    POST /keys                  your gateway key, for WeKnora (with your Windmill token)
+     GET  /health                for Docker's health check (no key needed)
+ 
+ The API key is your Windmill token: WM_TOKEN inside a Windmill script, or a token you make
+@@ -16,6 +17,10 @@ the token belongs to, reads that person's own Blythe variables with the same tok
+ (u/<them>/blythe_*, as f/dhr/blythe.py does), and runs their calls on their own Blythe
+ account, in their own llm_serve job. It only ever acts as the person whose token it holds.
+ 
++WeKnora uses a gateway key instead (ntk_..., keys.py): POST /keys hands a person theirs, when
++called with their own Windmill token, and keeps a copy of their Blythe variables for calls
++made with the key. The O2 pipeline does this at every build, so nobody sets WeKnora up.
++
+ It is only reachable inside the project server: from Windmill scripts as
+ http://llm-gateway:8000/v1, and from a laptop through an SSH tunnel to 127.0.0.1:8100
+ (gateway/README.md).
+@@ -40,6 +45,8 @@ from fastapi.responses import JSONResponse
+ 
+ from f.dhr.blythe import Blythe, BlytheError, load_account
+ 
++from .keys import PREFIX as KEY_PREFIX
++from .keys import Keys
+ from .openai_format import RequestError, to_completion, to_prompt
+ from .purposes import purpose as call_purpose
+ from .sessions import MODELS, RETIRED, GatewayError, Session, Settings, describe
+@@ -91,6 +98,7 @@ class Windmill:
+ class Gateway:
+     def __init__(self, windmill: Windmill, settings: Settings, data: Path, connect=None):
+         self.windmill, self.settings, self.data = windmill, settings, data
++        self.keys = Keys(data / "keys")
+         self.sessions: dict[tuple[str, str], Session] = {}  # (user, model key) -> session
+         self.lock = threading.Lock()
+         # One login at a time per person: their sessions (one per model) share a 2FA secret,
+@@ -100,9 +108,42 @@ class Gateway:
+         self.connect = connect or self._connect
+ 
+     def _connect(self, user: str, token: str):
+-        account = load_account(user, self.windmill.variables(token))
++        account = load_account(user, self.variable_reader(user, token))
+         return Blythe(account, keepalive=30).connect()
+ 
++    def variable_reader(self, user: str, token: str):
++        """How to read the person's Blythe variables: from Windmill with their own token, or,
++        for a call made with their gateway key (from WeKnora), from the copy POST /keys keeps."""
++        if not token.startswith(KEY_PREFIX):
++            return self.windmill.variables(token)
++        stored = self.keys.variables(user)
++        if stored is None:
++            raise BlytheError(
++                f"The gateway has no copy of {user}'s Blythe set-up yet: run a wiki build"
++                " (f/dhr/O2/pipeline), whose first step stores it."
++            )
++
++        def get_variable(path: str):
++            if path not in stored:
++                raise KeyError(path)
++            return stored[path]
++
++        return get_variable
++
++    def issue_key(self, user: str, token: str) -> str:
++        """The person's gateway key, after storing a copy of their Blythe variables (read with
++        their own Windmill token). Raises BlytheError if their Blythe set-up is incomplete."""
++        read, found = self.windmill.variables(token), {}
++
++        def get_variable(path: str):
++            value = read(path)
++            found[path] = value
++            return value
++
++        load_account(user, get_variable)  # checks the set-up is complete, reading what it needs
++        self.keys.save_variables(user, {p: v for p, v in found.items() if v})
++        return self.keys.key(user)
++
+     def _login(self, user: str, session: Session):
+         with self.lock:
+             lock = self.login_locks.setdefault(user, threading.Lock())
+@@ -208,6 +249,20 @@ def create_app(gateway: Gateway | None = None) -> FastAPI:
+         token = header[7:].strip() if header.lower().startswith("bearer ") else ""
+         if not token:
+             return None, None, error(401, "Send your Windmill token as the API key.", "auth")
++        if token.startswith(KEY_PREFIX):
++            user = gateway.keys.user_of(token)
++            if not user:
++                return (
++                    None,
++                    None,
++                    error(
++                        401,
++                        "That gateway key isn't valid (or the gateway's secret was renewed): run a"
++                        " wiki build, which gives your WeKnora entry a new one.",
++                        "auth",
++                    ),
++                )
++            return user, token, None
+         try:
+             user = gateway.windmill.user(token)
+         except httpx.HTTPError as problem:
+@@ -258,6 +313,25 @@ def create_app(gateway: Gateway | None = None) -> FastAPI:
+         session = gateway.sessions.get((user, key))
+         return session.status() if session else {"user": user, "model": key, "run_id": None}
+ 
++    @app.post("/keys")
++    def keys(request: Request):
++        """Your gateway key, for your WeKnora model entry. Needs your own Windmill token (not a
++        gateway key): the gateway reads your Blythe variables with it and keeps a copy."""
++        user, token, problem = caller(request)
++        if problem:
++            return problem
++        if token.startswith(KEY_PREFIX):
++            return error(403, "Ask for a key with your Windmill token, not a key.", "auth")
++        try:
++            key = gateway.issue_key(user, token)
++        except BlytheError as problem:
++            return error(400, str(problem), "invalid_request_error")
++        except httpx.HTTPError as problem:
++            return error(
++                502, f"Couldn't read your Blythe set-up from Windmill: {problem}", "server"
++            )
++        return {"user": user, "key": key}
++
+     @app.post("/start")
+     async def start(request: Request, model: str = "default"):
+         """Submits your job for one model if it isn't there, and returns at once (it may then
+diff --git a/gateway/keys.py b/gateway/keys.py
+new file mode 100644
+index 0000000..78189ad
+--- /dev/null
++++ b/gateway/keys.py
+@@ -0,0 +1,92 @@
++"""Gateway keys: the API key each person's WeKnora model entry uses (1 Dec 2026).
++
++Fix note. Problem: WeKnora's model entries used each person's own Windmill token as their
++API key, so the pipeline had to make a Windmill token for everyone. A Windmill job can't
++(POST /users/tokens/create answers 403 to a job's token), so anyone without an entry had to
++make one by hand in WeKnora, and the tokens ran out after a year. Why it matters: WeKnora
++was a set-up step everyone had to understand, and each entry held a token that could do
++anything that person can do in Windmill. Solution: the gateway gives each person their own
++key, which it alone can check and which does nothing but call the gateway as them:
++
++    ntk_<windmill user>_<signature>
++
++The signature is an HMAC of the user name with a secret the gateway makes once and keeps in
++its data volume (keys/secret). A key never expires; making a new secret (delete the file and
++restart the gateway) cancels every key, and the next build makes new ones.
++
++Calls made with a key come from WeKnora, which has no Windmill token to read the person's
++Blythe variables with. So when a key is handed out (POST /keys, called with the person's own
++Windmill token by f/dhr/O2/check_setup and create_wiki at every build), the gateway reads
++their Blythe variables (u/<them>/blythe_*) and keeps a copy, encrypted with a key made from
++the same secret, readable only by the gateway's user. Every build refreshes it, so a changed
++Blythe password reaches the gateway at the next build.
++"""
++
++from __future__ import annotations
++
++import base64
++import hashlib
++import hmac
++import json
++import os
++import re
++import secrets
++from pathlib import Path
++
++PREFIX = "ntk_"
++USER = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
++
++
++class Keys:
++    def __init__(self, folder: Path):
++        self.folder = folder
++
++    def _secret(self) -> bytes:
++        path = self.folder / "secret"
++        if not path.exists():
++            self.folder.mkdir(parents=True, exist_ok=True, mode=0o700)
++            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
++            with os.fdopen(fd, "w") as f:
++                f.write(secrets.token_hex(32))
++        return bytes.fromhex(path.read_text().strip())
++
++    def _signature(self, user: str) -> str:
++        return hmac.new(self._secret(), f"key:{user}".encode(), hashlib.sha256).hexdigest()[:40]
++
++    def key(self, user: str) -> str:
++        if not USER.match(user):
++            raise ValueError(f"Not a Windmill user name: {user!r}")
++        return f"{PREFIX}{user}_{self._signature(user)}"
++
++    def user_of(self, key: str) -> str | None:
++        """The person a key belongs to; None if it isn't a valid key."""
++        if not key.startswith(PREFIX):
++            return None
++        user, _, signature = key[len(PREFIX) :].rpartition("_")
++        if not user or not USER.match(user):
++            return None
++        return user if hmac.compare_digest(signature, self._signature(user)) else None
++
++    # --- the copy of each person's Blythe variables ---------------------------------------
++
++    def _fernet(self):
++        from cryptography.fernet import Fernet
++
++        derived = hmac.new(self._secret(), b"accounts", hashlib.sha256).digest()
++        return Fernet(base64.urlsafe_b64encode(derived))
++
++    def save_variables(self, user: str, values: dict[str, str]) -> None:
++        folder = self.folder / "accounts"
++        folder.mkdir(parents=True, exist_ok=True, mode=0o700)
++        token = self._fernet().encrypt(json.dumps(values).encode())
++        path, temporary = folder / f"{user}.enc", folder / f".{user}.enc.new"
++        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
++        with os.fdopen(fd, "wb") as f:
++            f.write(token)
++        temporary.replace(path)
++
++    def variables(self, user: str) -> dict[str, str] | None:
++        path = self.folder / "accounts" / f"{user}.enc"
++        if not path.exists():
++            return None
++        return json.loads(self._fernet().decrypt(path.read_bytes()))
+diff --git a/gateway/requirements.txt b/gateway/requirements.txt
+index ac9bab9..23fad76 100644
+--- a/gateway/requirements.txt
++++ b/gateway/requirements.txt
+@@ -4,3 +4,5 @@ uvicorn==0.54.0
+ httpx==0.28.1
+ paramiko==5.1.0
+ pyotp==2.12.1
++# The copy of each person's Blythe set-up behind their gateway key is encrypted (keys.py).
++cryptography==50.0.2
+diff --git a/server/weknora-app/Dockerfile b/server/weknora-app/Dockerfile
+new file mode 100644
+index 0000000..a3b41ea
+--- /dev/null
++++ b/server/weknora-app/Dockerfile
+@@ -0,0 +1,50 @@
++# Our own WeKnora app image: Tencent's v0.9.0 with narratrace.patch compiled in.
++#
++# Fix note (1 Dec 2026). Problem: four limits we needed changed are compiled into WeKnora,
++# so no setting can change them: the wiki read only the first 32,768 characters of each
++# review, linked pages only within one batch (so pages looked unlinked), planned folders
++# from Chinese examples (Chinese folder names), and offered only 5 look-alike pages when
++# merging duplicates. Why it matters: most of every DHR was never read, and the wiki was
++# poorly linked and full of duplicates. Solution: build WeKnora's program from source with
++# narratrace.patch (README.md in this folder explains each change) and put it into
++# Tencent's own image, so everything else (scripts, migrations, tools) is exactly v0.9.0.
++#
++# Built by `docker compose up -d --build` (server/update.sh). The first build takes a while
++# (Go, plus the Rust document parser WeKnora links); later builds reuse the cache.
++#
++# Moving to a new WeKnora version: change WEKNORA_VERSION here and the weknora-docreader and
++# weknora-frontend images in compose.yaml, then check narratrace.patch still applies (the
++# "WeKnora patch" check on every pull request does this).
++
++ARG WEKNORA_VERSION=v0.9.0
++
++FROM golang:1.26-bookworm AS builder
++ARG WEKNORA_VERSION
++
++RUN apt-get update && \
++    apt-get install -y --no-install-recommends git build-essential libsqlite3-dev curl ca-certificates && \
++    rm -rf /var/lib/apt/lists/*
++
++WORKDIR /src
++RUN git clone --depth 1 --branch "${WEKNORA_VERSION}" https://github.com/Tencent/WeKnora.git .
++COPY narratrace.patch /tmp/narratrace.patch
++RUN git apply /tmp/narratrace.patch
++
++RUN --mount=type=cache,target=/go/pkg/mod go mod download
++
++# The anydoc document parser, linked the same way as Tencent's image (WITH_ANYDOC=1).
++ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo
++ENV PATH=/usr/local/cargo/bin:$PATH
++RUN --mount=type=cache,target=/usr/local/cargo/registry \
++    --mount=type=cache,target=/usr/local/cargo/git \
++    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
++        | sh -s -- -y --profile minimal --default-toolchain stable && \
++    ./scripts/build-anydoc-lib.sh
++
++RUN --mount=type=cache,target=/go/pkg/mod \
++    --mount=type=cache,target=/root/.cache/go-build \
++    COMMIT_ID=narratrace make build-prod GO_BUILD_TAGS=anydoc
++
++FROM wechatopenai/weknora-app:${WEKNORA_VERSION}
++COPY --from=builder /src/WeKnora /app/WeKnora
++COPY narratrace.patch /app/narratrace.patch
+diff --git a/server/weknora-app/README.md b/server/weknora-app/README.md
+new file mode 100644
+index 0000000..b027746
+--- /dev/null
++++ b/server/weknora-app/README.md
+@@ -0,0 +1,58 @@
++# Our WeKnora build
++
++`compose.yaml`'s `weknora-app` is Tencent's WeKnora v0.9.0 with `narratrace.patch`
++compiled in (`Dockerfile`). Everything except the program itself (scripts, database
++migrations, tools) is Tencent's own image, unchanged. The website (`weknora-frontend`) and
++document reader (`weknora-docreader`) are still Tencent's.
++
++## What the patch changes, and why
++
++Most of the changes live in one new file, `internal/application/service/wiki_narratrace.go`,
++so the patch is easy to carry to a new version. Each edited place has a note saying the
++problem, why it matters and the fix.
++
++1. **How much of each review the wiki reads.** Tencent's wiki builder kept only the first
++   32,768 characters of a document (`maxContentForWiki`, fixed in the code). Most DHRs are
++   far longer, so most of each review never reached the model. The limit now comes from
++   `WEKNORA_WIKI_MAX_CONTENT_CHARS` (300,000 in `compose.yaml`; Tencent's 32,768 if unset).
++   The review, WeKnora's instructions and its 32,768-token reply allowance must all fit in
++   the model's window (131,072 tokens for `qwen-27b-bf16-graphs`), or the model server
++   refuses the call. 300,000 characters is about 75,000 tokens. Longer prompts also mean
++   fewer calls fit on the GPUs at once, so a build may run slower.
++2. **Links across the whole wiki.** After each batch, Tencent's code only linked the
++   batch's pages to each other (and to links they already had). Pages from different
++   batches never linked up, so many pages looked unlinked. Now the batch's pages are linked
++   to every page in the wiki, and every other page is linked to the batch's new pages. It
++   is plain text matching, with no model calls. Pages outside the batch are changed under
++   the same per-page lock WeKnora's own writers use, so no one's edit is overwritten.
++3. **English folder examples.** The folder-planning prompt's examples were all Chinese,
++   and Qwen sometimes copied them, giving Chinese folder names (25 Nov). They are now
++   English. `f/dhr/O2/english_folders` stays as a safety net.
++4. **More look-alikes when merging duplicates.** When deciding whether a new item is a page
++   that already exists, the model was shown the 5 most similar page names
++   (`dedupCandidateTopK`). Across 100 reviews the same agency is written many ways, so it
++   is now 10.
++
++## Checks
++
++The "WeKnora patch" job in `.github/workflows/checks.yml` applies the patch to a clean
++v0.9.0, builds the program and runs the wiki tests, on every pull request. The patch was
++written without a Go 1.26 toolchain to hand, so that job is its first compile: merge only
++once it passes.
++
++## Changing the patch
++
++```bash
++git clone --branch v0.9.0 https://github.com/Tencent/WeKnora.git && cd WeKnora
++git apply ../4yp_platform/server/weknora-app/narratrace.patch
++# edit, then:
++git add -N . && git diff > ../4yp_platform/server/weknora-app/narratrace.patch
++```
++
++Then merge and run `sudo /opt/dhr/server/update.sh`, which rebuilds the image.
++
++## Going back to Tencent's image
++
++In `compose.yaml`, replace `weknora-app`'s `build:` and `image:` lines with
++`image: wechatopenai/weknora-app:v0.9.0`, and run `update.sh`. Wikis are not affected: the
++patch changes how new pages are written, not what is stored.
+diff --git a/server/weknora-app/narratrace.patch b/server/weknora-app/narratrace.patch
+new file mode 100644
+index 0000000..d17e1a4
+--- /dev/null
++++ b/server/weknora-app/narratrace.patch
+@@ -0,0 +1,307 @@
++diff --git a/internal/agent/prompts_wiki.go b/internal/agent/prompts_wiki.go
++index 57f7733..107cea0 100644
++--- a/internal/agent/prompts_wiki.go
+++++ b/internal/agent/prompts_wiki.go
++@@ -7,6 +7,11 @@ package agent
++ // batch, when the KB still has no folders to anchor on). The result is applied
++ // in reduce only to pages that don't already have a category, so user edits and
++ // previously-filed pages are never churned.
+++//
+++// NarraTrace (1 Dec 2026): the examples below were all Chinese. Problem: with the wiki set
+++// to English, Qwen still sometimes copied them and made Chinese folder names, and because
+++// the prompt says to reuse existing labels exactly, one Chinese folder spread. Fix: English
+++// examples (the "Write ALL folder labels in {{.Language}}" rule is unchanged).
++ const WikiTaxonomyPlanPrompt = `You are organizing a wiki knowledge base into a navigation directory. Assign each item below to a directory path (category) so the whole set lands on ONE coherent tree.
++ 
++ <existing_folders>
++@@ -21,12 +26,12 @@ const WikiTaxonomyPlanPrompt = `You are organizing a wiki knowledge base into a
++ For every item, output a category path: an array of folder labels from broad to narrow (at most 2 levels). The category classifies WHAT the item fundamentally IS (the stable library "shelf" it always sits on), never the role it plays in one document.
++ 
++ How to choose a path for each item:
++-1. If an existing folder in <existing_folders> fits, REUSE its EXACT label (character-for-character). Do NOT invent a synonym folder (e.g. do NOT create "春节习俗" when "春节 / 传统习俗" already fits).
++-2. If NO existing folder fits, CREATE a new, broad, durable folder for it (e.g. an organization → "组织", a legal idea → "法律概念", a place → "地点"). The directory does not have to stay small — most items DO have a natural home, so coin a sensible top-level folder rather than leaving them unfiled. Group items of the SAME kind under the SAME new folder so the tree stays coherent.
+++1. If an existing folder in <existing_folders> fits, REUSE its EXACT label (character-for-character). Do NOT invent a synonym folder (e.g. do NOT create "Police Forces" when "Organisations / Police" already fits).
+++2. If NO existing folder fits, CREATE a new, broad, durable folder for it (e.g. an organization → "Organisations", a legal idea → "Legal Concepts", a place → "Places"). The directory does not have to stay small — most items DO have a natural home, so coin a sensible top-level folder rather than leaving them unfiled. Group items of the SAME kind under the SAME new folder so the tree stays coherent.
++ 3. Only give an empty path [] when an item genuinely belongs to NO durable subject at all. This must be RARE. The absence of a matching existing folder is NOT a reason for []; create a folder instead.
++ 
++ Other rules:
++-- Group items of the SAME kind under the SAME folder at the SAME depth. Do not file one equivalent item a level deeper than its siblings (e.g. avoid "地点 / 地址 / Address1" next to "地点 / Address2" — pick one consistent depth for equivalent items).
+++- Group items of the SAME kind under the SAME folder at the SAME depth. Do not file one equivalent item a level deeper than its siblings (e.g. avoid "Places / Addresses / Address1" next to "Places / Address2" — pick one consistent depth for equivalent items).
++ - Prefer a single broad top-level folder; add a second level only for a genuinely durable sub-domain shared by several items.
++ - Do NOT use the item type ("entity"/"concept") as a folder. Do NOT put slashes inside a single label.
++ - Every item slug in <items> MUST appear exactly once in the output.
++@@ -40,8 +45,8 @@ Other rules:
++ Output format:
++ {
++   "assignments": [
++-    {"slug": "entity/zhang-san", "path": ["人物"]},
++-    {"slug": "concept/spring-festival", "path": ["节日", "传统节日"]}
+++    {"slug": "entity/jane-smith", "path": ["People"]},
+++    {"slug": "concept/coercive-control", "path": ["Forms of Abuse", "Psychological Abuse"]}
++   ]
++ }`
++ 
++diff --git a/internal/application/service/wiki_ingest.go b/internal/application/service/wiki_ingest.go
++index 9445a62..8861d62 100644
++--- a/internal/application/service/wiki_ingest.go
+++++ b/internal/application/service/wiki_ingest.go
++@@ -38,8 +38,8 @@ import (
++ var ErrWikiIngestConcurrent = errors.New("concurrent wiki task active")
++ 
++ const (
++-	// maxContentForWiki limits the document content sent to LLM for wiki generation
++-	maxContentForWiki = 32768
+++	// maxContentForWiki (the document content sent to the LLM for wiki generation) is
+++	// now set by WEKNORA_WIKI_MAX_CONTENT_CHARS: see wiki_narratrace.go (NarraTrace).
++ 
++ 	// --- Phase 3: concurrent per-KB batches (standard/Redis mode) ---------
++ 	//
++diff --git a/internal/application/service/wiki_ingest_batch.go b/internal/application/service/wiki_ingest_batch.go
++index edf2008..6d8a516 100644
++--- a/internal/application/service/wiki_ingest_batch.go
+++++ b/internal/application/service/wiki_ingest_batch.go
++@@ -1222,7 +1222,8 @@ func (s *wikiIngestService) ProcessWikiFinalize(ctx context.Context, t *asynq.Ta
++ 
++ 	if len(affectedSlugs) > 0 {
++ 		s.cleanDeadLinks(ctx, payload.KnowledgeBaseID, affectedSlugs, batchCtx)
++-		s.injectCrossLinks(ctx, payload.KnowledgeBaseID, affectedSlugs, freshRefs, batchCtx)
+++		// NarraTrace: link across the whole wiki, not just this batch (wiki_narratrace.go).
+++		s.injectCrossLinksWholeWiki(ctx, payload.KnowledgeBaseID, affectedSlugs, freshRefs, batchCtx)
++ 	}
++ 
++ 	// A retract may leave one or more generated folders empty. Do not prune
++@@ -1379,8 +1380,8 @@ func (s *wikiIngestService) mapOneDocument(
++ 		chunks,
++ 	)
++ 	rawRuneCount := len([]rune(content))
++-	if len([]rune(content)) > maxContentForWiki {
++-		content = string([]rune(content)[:maxContentForWiki])
+++	if limit := maxContentForWiki(); rawRuneCount > limit { // NarraTrace: limit from the environment
+++		content = string([]rune(content)[:limit])
++ 	}
++ 	logger.Infof(ctx, "wiki ingest: doc %s chunks=%d content_len(raw=%d,truncated=%d)", knowledgeID, len(chunks), rawRuneCount, len([]rune(content)))
++ 
++diff --git a/internal/application/service/wiki_ingest_dedup.go b/internal/application/service/wiki_ingest_dedup.go
++index 0eb678f..ccc5663 100644
++--- a/internal/application/service/wiki_ingest_dedup.go
+++++ b/internal/application/service/wiki_ingest_dedup.go
++@@ -34,7 +34,12 @@ const (
++ 	// always the top hit. A tight K keeps each item's <candidates> list in
++ 	// the dedup prompt short, which improves the model's precision and cuts
++ 	// tokens, at negligible recall cost.
++-	dedupCandidateTopK = 5
+++	//
+++	// NarraTrace (1 Dec 2026): 5 -> 10. Problem: across 100 reviews the same agency is
+++	// written many ways ("Wiltshire Police", "Police (Wiltshire)", "the police force"), and
+++	// with only 5 look-alikes the real match was often not offered, so duplicate pages were
+++	// made. A few more candidates per item cost a slightly longer dedup prompt.
+++	dedupCandidateTopK = 10
++ 
++ 	// dedupCandidateScoreFloor is the Jaccard floor. Pairs at or above
++ 	// this similarity are always included regardless of the top-K cap.
++diff --git a/internal/application/service/wiki_narratrace.go b/internal/application/service/wiki_narratrace.go
++new file mode 100644
++index 0000000..fdd094e
++--- /dev/null
+++++ b/internal/application/service/wiki_narratrace.go
++@@ -0,0 +1,155 @@
+++package service
+++
+++// NarraTrace changes to WeKnora v0.9.0 (1 Dec 2026). Kept in this one file where possible,
+++// so the patch is easy to carry to a new WeKnora version. Each change says the problem, why
+++// it matters, and the fix. The patch also edits wiki_ingest.go (the constant below is now a
+++// variable), wiki_ingest_batch.go (calls injectCrossLinksWholeWiki), wiki_ingest_dedup.go
+++// (dedupCandidateTopK) and the folder-planning prompt's examples (English).
+++
+++import (
+++	"context"
+++	"os"
+++	"strconv"
+++	"strings"
+++	"sync"
+++
+++	"github.com/Tencent/WeKnora/internal/logger"
+++	"github.com/Tencent/WeKnora/internal/types"
+++)
+++
+++// ── 1. How much of each document the wiki reads ──────────────────────────
+++//
+++// Problem: the wiki builder kept only the first 32,768 characters of a document
+++// (maxContentForWiki, a fixed constant). Why: Domestic Homicide Reviews are typically
+++// 100,000+ characters, so most of each review never reached the model: no pages, no links,
+++// no citations for anything past the opening sections. Fix: the limit is read from
+++// WEKNORA_WIKI_MAX_CONTENT_CHARS at start-up (default: the original 32,768). Set it to fit
+++// the model's context window: the document plus WeKnora's own instructions plus the reply
+++// budget (wikiLLMMaxTokens, 32,768 tokens) must fit, or the model server refuses the call.
+++
+++const (
+++	wikiMaxContentEnv     = "WEKNORA_WIKI_MAX_CONTENT_CHARS"
+++	wikiMaxContentDefault = 32768
+++	wikiMaxContentFloor   = 4096
+++)
+++
+++var (
+++	maxContentForWikiOnce  sync.Once
+++	maxContentForWikiValue int
+++)
+++
+++// maxContentForWiki is the limit, read once, on first use (not at package start-up, so the
+++// warning below goes through the configured logger).
+++func maxContentForWiki() int {
+++	maxContentForWikiOnce.Do(func() { maxContentForWikiValue = wikiMaxContentFromEnv() })
+++	return maxContentForWikiValue
+++}
+++
+++func wikiMaxContentFromEnv() int {
+++	raw := strings.TrimSpace(os.Getenv(wikiMaxContentEnv))
+++	if raw == "" {
+++		return wikiMaxContentDefault
+++	}
+++	n, err := strconv.Atoi(raw)
+++	if err != nil || n < wikiMaxContentFloor {
+++		logger.Warnf(context.Background(),
+++			"wiki: ignoring %s=%q (want a whole number >= %d); using %d",
+++			wikiMaxContentEnv, raw, wikiMaxContentFloor, wikiMaxContentDefault)
+++		return wikiMaxContentDefault
+++	}
+++	return n
+++}
+++
+++// ── 2. Cross-links across the whole wiki ─────────────────────────────────
+++//
+++// Problem: after each batch, injectCrossLinks linked the batch's pages only to their own
+++// existing out-links and to pages written in the same batch (an upstream trade-off for
+++// 40,000-document knowledge bases, left to lint AutoFix). Why: with one batch per few
+++// reviews, a page written early never linked to pages written later, and a new page never
+++// linked to older ones, so the wiki filled with pages that look unlinked. Fix: the pages of
+++// the batch are linked against every page title and alias in the wiki, and every OTHER page
+++// is linked to the batch's new titles. Pages outside the batch are re-read and rewritten
+++// under the same per-page lock the reducers use, so a concurrent batch's edit is never
+++// overwritten. Linking is text matching only (linkifyContent): no model calls.
+++
+++func (s *wikiIngestService) injectCrossLinksWholeWiki(
+++	ctx context.Context,
+++	kbID string,
+++	affectedSlugs []string,
+++	freshRefs []linkRef,
+++	batchCtx *WikiBatchContext,
+++) {
+++	allPages, err := s.wikiService.ListAllPages(ctx, kbID)
+++	if err != nil {
+++		logger.Warnf(ctx, "wiki ingest: whole-wiki cross-links: list pages failed (%v); "+
+++			"falling back to the batch-only pass", err)
+++		s.injectCrossLinks(ctx, kbID, affectedSlugs, freshRefs, batchCtx)
+++		return
+++	}
+++	allRefs := collectLinkRefs(allPages)
+++
+++	affected := make(map[string]bool, len(affectedSlugs))
+++	for _, slug := range affectedSlugs {
+++		affected[slug] = true
+++	}
+++
+++	linkedBatch, linkedOthers := 0, 0
+++
+++	// (a) The batch's own pages, against every page in the wiki.
+++	for _, slug := range affectedSlugs {
+++		page, err := s.wikiService.GetPageBySlug(ctx, kbID, slug)
+++		if err != nil || page == nil || page.PageType == types.WikiPageTypeIndex {
+++			continue
+++		}
+++		newContent, changed := linkifyContent(page.Content, allRefs, page.Slug)
+++		if !changed {
+++			continue
+++		}
+++		page.Content = newContent
+++		if err := s.wikiService.UpdateAutoLinkedContent(ctx, page); err != nil {
+++			logger.Warnf(ctx, "wiki ingest: cross-link injection failed for %s: %v", page.Slug, err)
+++			continue
+++		}
+++		linkedBatch++
+++	}
+++
+++	// (b) Every other page, against the batch's new titles and aliases. The listed copy is
+++	// only used to skip pages with nothing to link; the page is re-read under its lock.
+++	if len(freshRefs) > 0 {
+++		for _, listed := range allPages {
+++			if affected[listed.Slug] || listed.PageType == types.WikiPageTypeIndex {
+++				continue
+++			}
+++			if _, changed := linkifyContent(listed.Content, freshRefs, listed.Slug); !changed {
+++				continue
+++			}
+++			slug := listed.Slug
+++			ran, err := s.withSlugLock(ctx, kbID, slug, func() error {
+++				page, err := s.wikiService.GetPageBySlug(ctx, kbID, slug)
+++				if err != nil || page == nil || page.Status == types.WikiPageStatusArchived {
+++					return nil
+++				}
+++				newContent, changed := linkifyContent(page.Content, freshRefs, page.Slug)
+++				if !changed {
+++					return nil
+++				}
+++				page.Content = newContent
+++				if err := s.wikiService.UpdateAutoLinkedContent(ctx, page); err != nil {
+++					return err
+++				}
+++				linkedOthers++
+++				return nil
+++			})
+++			if err != nil {
+++				logger.Warnf(ctx, "wiki ingest: cross-link injection failed for %s: %v", slug, err)
+++			} else if !ran {
+++				logger.Infof(ctx, "wiki ingest: %s busy, its cross-links wait for a later batch", slug)
+++			}
+++		}
+++	}
+++
+++	if linkedBatch+linkedOthers > 0 {
+++		logger.Infof(ctx, "wiki ingest: whole-wiki cross-links: %d batch pages, %d other pages",
+++			linkedBatch, linkedOthers)
+++	}
+++}
++diff --git a/internal/application/service/wiki_narratrace_test.go b/internal/application/service/wiki_narratrace_test.go
++new file mode 100644
++index 0000000..543c5cb
++--- /dev/null
+++++ b/internal/application/service/wiki_narratrace_test.go
++@@ -0,0 +1,39 @@
+++package service
+++
+++import (
+++	"strings"
+++	"testing"
+++)
+++
+++// NarraTrace: WEKNORA_WIKI_MAX_CONTENT_CHARS sets how much of a document the wiki reads.
+++func TestWikiMaxContentFromEnv(t *testing.T) {
+++	cases := []struct {
+++		value string
+++		want  int
+++	}{
+++		{"", wikiMaxContentDefault},
+++		{"320000", 320000},
+++		{" 120000 ", 120000},
+++		{"100", wikiMaxContentDefault},  // below the floor: ignored
+++		{"lots", wikiMaxContentDefault}, // not a number: ignored
+++	}
+++	for _, c := range cases {
+++		t.Setenv(wikiMaxContentEnv, c.value)
+++		if got := wikiMaxContentFromEnv(); got != c.want {
+++			t.Errorf("%s=%q: got %d, want %d", wikiMaxContentEnv, c.value, got, c.want)
+++		}
+++	}
+++}
+++
+++// NarraTrace: the second pass links an older page to a title written in a later batch.
+++func TestFreshTitlesLinkIntoOlderPages(t *testing.T) {
+++	older := "The victim was referred to the Multi-Agency Risk Assessment Conference in 2019."
+++	fresh := []linkRef{{slug: "entity/marac", matchText: "Multi-Agency Risk Assessment Conference"}}
+++	got, changed := linkifyContent(older, fresh, "entity/victim")
+++	if !changed {
+++		t.Fatalf("expected a link to be added, got %q", got)
+++	}
+++	if want := "[[entity/marac|Multi-Agency Risk Assessment Conference]]"; !strings.Contains(got, want) {
+++		t.Fatalf("got %q, want it to contain %q", got, want)
+++	}
+++}
+diff --git a/tests/test_gateway.py b/tests/test_gateway.py
+index 0d8bca3..9461c48 100644
+--- a/tests/test_gateway.py
++++ b/tests/test_gateway.py
+@@ -730,3 +730,84 @@ def test_each_weknora_step_is_recognised_from_its_prompt():
+         "messages": [{"role": "user", "content": [{"type": "text", "text": "<page_metadata>"}]}]
+     }
+     assert purpose(parts) == "page_write"
++
++
++# ---------------------------------------------------------------- gateway keys (WeKnora)
++
++
++def fake_load_account(user, get_variable):
++    """Reads the variables the real one reads, without checking an SSH key or 2FA secret."""
++    found = {}
++    for name in (
++        "blythe_username",
++        "blythe_ssh_key",
++        "blythe_key_passphrase",
++        "blythe_totp_secret",
++    ):
++        try:
++            found[name] = get_variable(f"u/{user}/{name}")
++        except Exception:  # noqa: BLE001 - as load_account: a missing variable
++            found[name] = None
++    if not found["blythe_ssh_key"]:
++        raise BlytheError(f"{user} has no Blythe account set up in Windmill")
++    return found
++
++
++def test_weknora_gets_a_gateway_key_and_its_calls_run_on_the_owners_account(setup, monkeypatch):
++    """1 Dec 2026: WeKnora entries use a gateway key, not a Windmill token. A key is handed
++    out only to the owner's own Windmill token, and calls made with it run as the owner."""
++    import gateway.app as app_module
++
++    monkeypatch.setattr(app_module, "load_account", fake_load_account)
++    client, accounts, gateway = setup
++    reply = client.post("/keys", headers={"Authorization": "Bearer tok-ks"})
++    assert reply.status_code == 200, reply.text
++    key = reply.json()["key"]
++    assert reply.json()["user"] == "ks0610" and key.startswith("ntk_ks0610_")
++    assert client.post("/keys", headers={"Authorization": "Bearer tok-ks"}).json()["key"] == key
++
++    answered = chat(client, token=key)
++    assert answered.status_code == 200, answered.text
++    assert accounts["ks0610"].logins == [key] and accounts["rshields2004"].logins == []
++
++    # The copy of the Blythe set-up behind the key: encrypted, and only the owner's.
++    stored = gateway.keys.variables("ks0610")
++    assert stored["u/ks0610/blythe_ssh_key"] == "value of blythe_ssh_key"
++    raw = (gateway.data / "keys" / "accounts" / "ks0610.enc").read_bytes()
++    assert b"blythe_ssh_key" not in raw
++    read = gateway.variable_reader("ks0610", key)
++    assert read("u/ks0610/blythe_totp_secret") == "value of blythe_totp_secret"
++    with pytest.raises(KeyError):
++        read("u/rshields2004/blythe_ssh_key")
++    with pytest.raises(BlytheError, match="no copy"):
++        gateway.variable_reader("rshields2004", gateway.keys.key("rshields2004"))
++
++
++def test_a_gateway_key_cant_be_forged_or_used_to_get_another(setup, monkeypatch):
++    import gateway.app as app_module
++
++    monkeypatch.setattr(app_module, "load_account", fake_load_account)
++    client, accounts, gateway = setup
++    key = client.post("/keys", headers={"Authorization": "Bearer tok-ks"}).json()["key"]
++    forged = key.replace("ntk_ks0610_", "ntk_rshields2004_")
++    assert chat(client, token=forged).status_code == 401
++    assert chat(client, token=key[:-1] + ("0" if key[-1] != "0" else "1")).status_code == 401
++    assert client.post("/keys", headers={"Authorization": f"Bearer {key}"}).status_code == 403
++    assert accounts["rshields2004"].logins == []
++
++    # A new secret (the file deleted, the gateway restarted) cancels every key.
++    (gateway.data / "keys" / "secret").unlink()
++    assert chat(client, token=key).status_code == 401
++
++
++def test_no_key_without_a_complete_blythe_set_up(setup, monkeypatch):
++    import gateway.app as app_module
++
++    def incomplete(user, get_variable):
++        raise BlytheError(f"{user} has no Blythe account set up in Windmill")
++
++    monkeypatch.setattr(app_module, "load_account", incomplete)
++    client, _, gateway = setup
++    reply = client.post("/keys", headers={"Authorization": "Bearer tok-ks"})
++    assert reply.status_code == 400 and "Blythe" in reply.json()["error"]["message"]
++    assert gateway.keys.variables("ks0610") is None
+diff --git a/tests/test_gateway_setup.py b/tests/test_gateway_setup.py
+index ef1027c..c51f109 100644
+--- a/tests/test_gateway_setup.py
++++ b/tests/test_gateway_setup.py
+@@ -19,7 +19,7 @@ def test_the_image_uses_the_locked_package_versions():
+         if line.strip() and not line.startswith("#"):
+             name, version = line.split("==")
+             pins[name.strip()] = version.strip()
+-    assert set(pins) == {"fastapi", "uvicorn", "httpx", "paramiko", "pyotp"}
++    assert set(pins) == {"fastapi", "uvicorn", "httpx", "paramiko", "pyotp", "cryptography"}
+     for name, version in pins.items():
+         assert LOCKED[name] == version, (
+             f"{name} is {version} in the image but {LOCKED[name]} in uv.lock"
+diff --git a/tests/test_o2.py b/tests/test_o2.py
+index e0337cb..d7a52fd 100644
+--- a/tests/test_o2.py
++++ b/tests/test_o2.py
+@@ -107,6 +107,14 @@ def test_the_default_instructions_fit_weknoras_limit():
+     assert len(EXTRACTION.encode()) <= 4000 and len(CONTENT.encode()) <= 4000
+ 
+ 
++@pytest.fixture(autouse=True)
++def gateway_key_stand_in(monkeypatch):
++    """model_entry asks the LLM gateway for the runner's key (1 Dec 2026); not in tests."""
++    from f.dhr import weknora
++
++    monkeypatch.setattr(weknora, "gateway_key", lambda: "ntk_runner_sig")
++
++
+ def fake_weknora(handler, shared=False):
+     return WeKnora(
+         key="k",
+@@ -448,14 +456,31 @@ def long_review(n_sections=12, paragraphs=6, words=60):
+ 
+ 
+ def test_a_long_review_is_uploaded_whole():
+-    from f.dhr.O2.kb_settings import WEKNORA_WIKI_READ_LIMIT
+-
+     blocks, levels = long_review()
+     text, _ = reviews.render_markdown("R", blocks, levels)
+-    assert len(text) > WEKNORA_WIKI_READ_LIMIT // 8 and text.startswith("# R\n")
++    assert len(text) > 20_000 and text.startswith("# R\n")
+     assert not hasattr(reviews, "split_into_parts")
+ 
+ 
++def test_the_wiki_read_limit_matches_the_server():
++    """kb_settings repeats WeKnora's WEKNORA_WIKI_MAX_CONTENT_CHARS (our patched image, 1 Dec
++    2026), and it fits the model's window with WeKnora's 32,768-token reply allowance."""
++    from pathlib import Path
++
++    import yaml
++
++    from f.dhr.O2.kb_settings import WEKNORA_WIKI_READ_LIMIT
++    from gateway.sessions import MODELS
++
++    compose = yaml.safe_load((Path(__file__).parents[1] / "compose.yaml").read_text())
++    app = compose["services"]["weknora-app"]
++    assert int(app["environment"]["WEKNORA_WIKI_MAX_CONTENT_CHARS"]) == WEKNORA_WIKI_READ_LIMIT
++    assert app["build"] == "./server/weknora-app"
++    smallest_window = min(m["max_model_len"] for m in MODELS.values())
++    # About 4 characters a token, plus 8,000 tokens for WeKnora's own instructions.
++    assert WEKNORA_WIKI_READ_LIMIT / 4 + 8_000 + 32_768 <= smallest_window
++
++
+ def test_knowledge_base_settings_are_checked():
+     from f.dhr.O2 import kb_settings as ks
+ 
+@@ -1442,7 +1467,8 @@ def test_one_entry_per_person_is_reused_for_every_model_never_copied():
+ 
+     fake.calls.clear()
+     assert wk.model_entry(BF16, user="rshields2004")["id"] == "m1"
+-    assert fake.calls == [("GET", "/api/v1/models")]  # already right: nothing changed
++    # already right: nothing changed but the key, set again at every build
++    assert fake.calls == [("GET", "/api/v1/models"), ("PUT", "/api/v1/models/m1/credentials")]
+ 
+     assert wk.model_entry(BF16_GRAPHS, user="rshields2004")["id"] == "m1"
+     assert hand_made["name"] == "qwen-27b-bf16-graphs"
+@@ -1542,14 +1568,12 @@ def test_one_build_at_a_time_per_person():
+     assert entry["parameters"]["custom_headers"] == {"X-NarraTrace-Build": "wiki-1"}
+ 
+ 
+-def test_with_no_entry_at_all_one_is_made_from_scratch_with_a_new_token():
+-    """26 Nov 2026: nobody needs to add a model in WeKnora by hand."""
+-    from datetime import date, timedelta
+-
++def test_with_no_entry_at_all_one_is_made_with_the_gateway_key():
++    """1 Dec 2026: nobody sets WeKnora up. The entry is made with the runner's gateway key,
++    not a Windmill token (which a Windmill job can't make)."""
+     fake = FakeModels([])
+     wk = fake_weknora(fake, shared=True)
+-    until = date.today() + timedelta(days=365)
+-    entry = wk.model_entry(BF16, user="ks0610", new_token=lambda: ("tok-new", until))
++    entry = wk.model_entry(BF16, user="ks0610", new_key=lambda: "ntk_ks0610_abc")
+     assert entry["name"] == "qwen-27b-bf16" and entry["display_name"] == "Qwen (ks0610)"
+     assert entry["parameters"] == {
+         "base_url": "http://llm-gateway:8000/v1",
+@@ -1557,39 +1581,29 @@ def test_with_no_entry_at_all_one_is_made_from_scratch_with_a_new_token():
+         "context_window": 131072,
+         "max_concurrency": 64,
+     }
+-    assert fake.keys[entry["id"]] == "tok-new"
+-    assert f"valid until {until.isoformat()}" in entry["description"]
++    assert fake.keys[entry["id"]] == "ntk_ks0610_abc"
++    assert "valid until" not in entry["description"]
+ 
+-    # Switching model keeps the token's end date in the description, and makes nothing new.
+-    switched = wk.model_entry(BF16_GRAPHS, user="ks0610", new_token=lambda: pytest.fail("new"))
++    # Every build sets the key again (so an entry still holding an old Windmill token is
++    # switched over) and makes nothing new.
++    fake.keys[entry["id"]] = "an old Windmill token"
++    switched = wk.model_entry(BF16_GRAPHS, user="ks0610", new_key=lambda: "ntk_ks0610_abc")
+     assert switched["id"] == entry["id"] and len(fake.models) == 1
+-    assert f"valid until {until.isoformat()}" in switched["description"]
+-
+-    # A month before the token ends, the pipeline gives the entry a new one.
+-    soon = (date.today() + timedelta(days=10)).isoformat()
+-    stored = fake.models[0]
+-    stored["description"] = stored["description"].replace(until.isoformat(), soon)
+-    later = date.today() + timedelta(days=365)
+-    renewed = wk.model_entry(BF16_GRAPHS, user="ks0610", new_token=lambda: ("tok-2", later))
+-    assert fake.keys[entry["id"]] == "tok-2" and later.isoformat() in renewed["description"]
+-    calls = len(fake.calls)
+-    wk.model_entry(BF16_GRAPHS, user="ks0610", new_token=lambda: pytest.fail("renewed too soon"))
+-    assert len(fake.calls) == calls + 1  # just the look
+-
+-    def no_token():
+-        raise RuntimeError("job tokens can't make tokens")
+-
+-    with pytest.raises(WeKnoraError, match="Couldn't make a Windmill token"):
+-        wk.model_entry(BF16, user="someone_new", new_token=no_token)
+-
+-    made = wk.model_entry(BF16, user="newcomer", new_token=lambda: ("t", until), build="w9")
++    assert fake.keys[entry["id"]] == "ntk_ks0610_abc"
++
++    def no_key():
++        raise RuntimeError("ks0610 has no Blythe account set up in Windmill")
++
++    with pytest.raises(WeKnoraError, match="blythe_check"):
++        wk.model_entry(BF16, user="someone_new", new_key=no_key)
++    assert len(fake.models) == 1  # nothing made without a key
++
++    made = wk.model_entry(BF16, user="newcomer", new_key=lambda: "ntk_n_x", build="w9")
+     assert made["parameters"]["custom_headers"] == {"X-NarraTrace-Build": "w9"}
+ 
+ 
+ def test_making_an_entry_is_never_retried():
+     """A retried POST /models after a lost answer could make a second entry."""
+-    from datetime import date
+-
+     calls = []
+ 
+     def handler(request):
+@@ -1600,7 +1614,7 @@ def test_making_an_entry_is_never_retried():
+ 
+     wk = fake_weknora(handler, shared=True)
+     with pytest.raises(WeKnoraError, match="502"):
+-        wk.model_entry(BF16, user="ks0610", new_token=lambda: ("t", date.today()))
++        wk.model_entry(BF16, user="ks0610", new_key=lambda: "ntk_ks0610_abc")
+     assert calls.count("POST") == 1
+ 
+ 
+@@ -1618,32 +1632,23 @@ def test_a_models_entry_follows_the_gateways_numbers():
+     assert made["parameters"] == {"context_window": 131072, "max_concurrency": 64}
+ 
+ 
+-def test_the_token_comes_from_the_windmill_client(monkeypatch):
+-    """wmill 1.875 has no wmill.create_token (26 Nov 2026): the client's, else the API."""
+-    import sys
+-    import types
+-
+-    from f.dhr import weknora
++def test_the_key_comes_from_the_gateway(monkeypatch):
++    """The runner's gateway key is asked for with their own Windmill token (POST /keys)."""
++    from f.dhr import llm
+ 
+-    posted = []
+-
+-    class OldClient:
+-        def post(self, endpoint, json=None):
+-            posted.append((endpoint, json))
+-            return types.SimpleNamespace(text='"tok-api"')
+-
+-    class NewClient(OldClient):
+-        def create_token(self, duration):
+-            return f"tok-{duration.days}"
+-
+-    fake = types.ModuleType("wmill")
+-    fake.Windmill = NewClient
+-    monkeypatch.setitem(sys.modules, "wmill", fake)
+-    assert weknora.make_gateway_token()[0] == "tok-365" and posted == []
+-    fake.Windmill = OldClient
+-    token, until = weknora.make_gateway_token()
+-    assert token == "tok-api" and posted[0][0] == "/users/tokens/create"
+-    assert posted[0][1]["label"] == "NarraTrace WeKnora model entries"
++    asked = []
++    monkeypatch.setattr(
++        llm,
++        "_gateway",
++        lambda method, path, params=None: (
++            asked.append((method, path))
++            or {
++                "user": "ks0610",
++                "key": "ntk_ks0610_abc",
++            }
++        ),
++    )
++    assert llm.gateway_key() == "ntk_ks0610_abc" and asked == [("post", "/keys")]
+ 
+ 
+ def test_each_builds_model_calls_are_kept_against_a_real_database(monkeypatch):

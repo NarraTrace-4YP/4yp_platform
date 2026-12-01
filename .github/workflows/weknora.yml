@@ -1,0 +1,40 @@
+# Our WeKnora build (server/weknora-app): applies narratrace.patch to a clean copy of the
+# WeKnora version the Dockerfile names, builds the program and runs the wiki tests. Runs only
+# when that folder changes, so other pull requests aren't slowed down. Merge a change to the
+# patch only once this passes: the server builds the same code in server/update.sh.
+name: WeKnora patch
+
+on:
+  pull_request:
+    paths: ["server/weknora-app/**", ".github/workflows/weknora.yml"]
+  push:
+    branches: [main]
+    paths: ["server/weknora-app/**", ".github/workflows/weknora.yml"]
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: WeKnora patch builds and passes the wiki tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Clean WeKnora at the Dockerfile's version, with our patch
+        run: |
+          version=$(sed -n 's/^ARG WEKNORA_VERSION=//p' server/weknora-app/Dockerfile)
+          git clone --depth 1 --branch "$version" https://github.com/Tencent/WeKnora.git weknora
+          git -C weknora apply "$PWD/server/weknora-app/narratrace.patch"
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: weknora/go.mod
+          cache-dependency-path: weknora/go.sum
+      - name: gofmt
+        working-directory: weknora
+        run: test -z "$(gofmt -l internal/agent internal/application/service)"
+      # Without the anydoc tag (the Rust document parser), which the patch doesn't touch:
+      # the Docker build on the server links it as Tencent's image does.
+      - name: Build
+        working-directory: weknora
+        run: CGO_ENABLED=1 go build -o /tmp/WeKnora ./cmd/server
+      - name: Wiki tests
+        working-directory: weknora
+        run: go test ./internal/agent/ ./internal/application/service/ -run 'Wiki|Linkify|Taxonomy|Dedup|Fresh'

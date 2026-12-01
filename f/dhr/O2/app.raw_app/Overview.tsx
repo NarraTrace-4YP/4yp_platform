@@ -74,11 +74,9 @@ export default function Overview() {
         <p>Each review goes in as Markdown, built from O1 rather than the raw PDF text:</p>
         <ul>
           <li>
-            <strong>In parts.</strong> WeKnora’s wiki reads only the first 32,768 characters of
-            a file, and almost every review is longer (about 120,000 characters is typical), so
-            each review is cut at its headings into files of at most 30,000 characters. Each part
-            names its review, which part it is, and the section and template section it
-            continues, so it reads on its own.
+            <strong>Whole.</strong> Each review is one file. Our own build of WeKnora reads up to
+            300,000 characters of it (Tencent’s version stopped at 32,768, which cut most
+            reviews short; builds before 1 December 2026 read only that much).
           </li>
           <li>
             <strong>O1’s section hierarchy.</strong> Every heading at its own depth, then its
@@ -137,17 +135,10 @@ export default function Overview() {
             Check your Blythe set-up with <code>f/dhr/tools/blythe_check</code>.
           </li>
           <li>
-            Join the team’s WeKnora space. Every wiki is built there, reached with the shared key{' '}
-            <code>f/dhr/weknora_api_key</code>, so everyone can open every build.
-          </li>
-          <li>
-            In that space, add your own entry for the team model (Settings → Models → Add Model,
-            chat, source API): provider Custom (OpenAI-compatible), base URL{' '}
-            <code>http://llm-gateway:8000/v1</code>, your own Windmill token as the API key, model
-            name <code>default</code>, display name{' '}
-            <code>Qwen (&lt;your Windmill username&gt;)</code>, context window 131072. Each build
-            sets the rest. The flow uses only the entry with your name, so your builds run on your
-            own Blythe account and never on someone else’s.
+            Nothing to set up in WeKnora. The flow makes your own model entry there,{' '}
+            <code>Qwen (&lt;your Windmill username&gt;)</code>, and keeps it up to date, so your
+            builds run on your own Blythe account and never on someone else’s. Every wiki is
+            built in the team’s shared WeKnora space, so everyone can open every build.
           </li>
           <li>
             Run <code>f/dhr/O2/pipeline</code>. Start with the 10 pilot reviews.
