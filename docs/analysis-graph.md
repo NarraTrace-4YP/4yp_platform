@@ -29,8 +29,8 @@ server, under Neo4j.
    (`neo4j+s://team@neo4j.<domain>:443`).
 2. Type the password once and connect.
 
-From then on that web browser reconnects by itself on every visit. Neo4j keeps the login in
-the browser (`browser.retain_connection_credentials`, no time limit). Use `:server disconnect`
+From then on that web browser reconnects by itself on later visits, because Neo4j Browser
+keeps the login in the browser. Use `:server disconnect`
 to forget it, for example on a shared computer.
 
 Server admins also have the `neo4j` login (`WEKNORA_GRAPH_PASSWORD` in `.env`), which WeKnora

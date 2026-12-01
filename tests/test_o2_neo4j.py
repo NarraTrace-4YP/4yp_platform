@@ -205,8 +205,8 @@ def test_the_browser_opens_ready_to_connect_with_the_team_login():
     assert "https neo4j%2Bs 443" in block  # encrypted over HTTPS; "+" written as %2B
     assert "header Accept *text/html*" in block  # drivers' JSON discovery isn't redirected
     compose = (ROOT / "compose.yaml").read_text(encoding="utf-8")
-    assert 'NEO4J_browser_retain__connection__credentials: "true"' in compose
-    assert 'NEO4J_browser_credential__timeout: "0"' in compose
+    # Neo4j 2025 refuses to start with the old browser.* settings (1 Dec 2026).
+    assert "NEO4J_browser_" not in compose
 
 
 def test_team_sync_makes_the_shared_login_without_passwords_on_the_command_line():
