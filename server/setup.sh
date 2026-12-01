@@ -237,8 +237,9 @@ main() {
 		      https://windmill.$DOMAIN/
 		(The token is also kept in $ENV_FILE as WINDMILL_DEPLOY_TOKEN.)
 
-		If the web addresses don't load yet, check that $DOMAIN, windmill.$DOMAIN and
-		mlflow.$DOMAIN all point at this server in your DNS. HTTPS starts working once they do.
+		If the web addresses don't load yet, check that $DOMAIN, windmill.$DOMAIN,
+		mlflow.$DOMAIN, weknora.$DOMAIN and neo4j.$DOMAIN all point at this server in your
+		DNS. HTTPS starts working once they do.
 	EOF
 }
 

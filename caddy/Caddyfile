@@ -73,3 +73,20 @@
 	respond @signup "New accounts are made by the server admins. See ~/ACCOUNTS.txt on the server." 403
 	reverse_proxy weknora-frontend:80
 }
+
+# Neo4j Browser for the project's graph database (weknora-neo4j, docs/analysis-graph.md). The Browser
+# page comes from Neo4j's web port; its database connection is a websocket to the same
+# address, which goes to the bolt port. Neo4j's own login protects both.
+{$PUBLIC_SCHEME}://neo4j.{$DOMAIN} {
+	@bolt {
+		header Connection *Upgrade*
+		header Upgrade websocket
+	}
+	handle @bolt {
+		reverse_proxy weknora-neo4j:7687
+	}
+	handle {
+		encode zstd gzip
+		reverse_proxy weknora-neo4j:7474
+	}
+}

@@ -8,7 +8,8 @@ description: "Builds one LLM wiki from O1's output, as the person running it:
   Markdown built from O1 (sections, rejoined paragraphs, stage 5's template
   labels), then checks every few minutes until WeKnora has finished, copying the
   wiki's pages, links and sources into the database (schema wiki) each time. The
-  O2 app (f/dhr/O2/app) shows the result."
+  O2 app (f/dhr/O2/app) shows the result, and a copy goes into the analysis
+  graph (Neo4j Browser at neo4j.<domain>, f/dhr/O2/to_neo4j)."
 value:
   modules:
     - id: check_setup
@@ -213,6 +214,30 @@ value:
               value: 1800
         max_duration_secs: 259200
         skip_failures: false
+    - id: to_neo4j
+      summary: Copy the wiki and its knowledge graph into the analysis graph (Neo4j
+        Browser at neo4j.<domain>); a failure here leaves the build as it is
+      value:
+        type: script
+        input_transforms:
+          instance_id:
+            type: javascript
+            expr: results.create_wiki.instance_id
+          all_builds:
+            type: static
+            value: false
+          remove:
+            type: static
+            value: false
+        path: f/dhr/O2/to_neo4j/to_neo4j
+      continue_on_error: true
+      retry:
+        constant:
+          attempts: 1
+          seconds: 60
+      timeout:
+        type: static
+        value: 1800
     - id: report
       summary: Report the finished build
       value:
@@ -222,6 +247,9 @@ value:
           checks:
             type: javascript
             expr: results.wait_for_wiki
+          neo4j:
+            type: javascript
+            expr: results.to_neo4j
           created:
             type: javascript
             expr: results.create_wiki
@@ -242,10 +270,13 @@ value:
       note: A fresh WeKnora knowledge base per run; the wiki is copied into the
         database at every check.
       start_id: create_wiki
-    - summary: Report
+    - summary: Copy and report
       color: gray
       end_id: report
-      start_id: report
+      note: The wiki and its knowledge graph are copied into the analysis graph
+        (f/dhr/O2/neo4j_copy.py), replacing any earlier copy. If that fails the
+        build still counts as finished; copy it later with f/dhr/O2/to_neo4j.
+      start_id: to_neo4j
 schema:
   $schema: https://json-schema.org/draft/2020-12/schema
   type: object

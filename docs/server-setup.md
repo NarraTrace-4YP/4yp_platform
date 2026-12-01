@@ -86,10 +86,12 @@ The server exposes three web interfaces:
 - **Landing page:** Provides links to the project's services and applications.
 - **Windmill:** Runs and manages the processing pipelines.
 - **MLflow:** Displays experiment runs, model settings and results.
+- **WeKnora:** Builds and shows the LLM wikis.
+- **Neo4j Browser:** Explores and analyses the copies of the wiki graphs ([analysis-graph.md](analysis-graph.md)).
 
 Each interface needs a domain name pointing to the server.
 
-In your DNS provider's control panel, create four **A records**, all pointing to the server's public IPv4 address:
+In your DNS provider's control panel, create five **A records**, all pointing to the server's public IPv4 address:
 
 | Host | Purpose | Points to |
 |---|---|---|
@@ -97,6 +99,7 @@ In your DNS provider's control panel, create four **A records**, all pointing to
 | `windmill` | `windmill.<domain>` | Server IP |
 | `mlflow` | `mlflow.<domain>` | Server IP |
 | `weknora` | `weknora.<domain>` | Server IP |
+| `neo4j` | `neo4j.<domain>` (Neo4j Browser) | Server IP |
 
 Most DNS providers, including Namecheap, use `@` to represent the root domain.
 

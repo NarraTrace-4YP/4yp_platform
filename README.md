@@ -148,6 +148,7 @@ Once your account is ready, open:
 - **Windmill:** `https://windmill.<domain>`
 - **MLflow:** `https://mlflow.<domain>`
 - **WeKnora:** `https://weknora.<domain>` (the LLM wiki; see [docs/weknora.md](docs/weknora.md))
+- **Neo4j Browser:** `https://neo4j.<domain>` (the project's graph database: WeKnora's knowledge graphs and the wiki builds, for analysis; see [docs/analysis-graph.md](docs/analysis-graph.md))
 
 For Windmill, sign in using the email address listed in `ACCOUNTS.txt`.
 

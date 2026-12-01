@@ -28,7 +28,11 @@ removes everything a build made, in this order, and can be run again if a step f
      their builds is still uploading or building, or with stop_model_job off. The job is shared
      by everything the person sends through the gateway; the next call simply starts a new
      one. Logs in to Blythe as the person running this, with their own variables;
-  5. deletes the build from the database: wiki.instances and, with it, its documents,
+  5. removes the build's analysis copy (its Build, Review, Entity and Page nodes,
+     f/dhr/O2/to_neo4j) from the same graph database,
+     if it has one; a copy that can't be reached is reported, not an error, as it is only
+     a copy (f/dhr/O2/to_neo4j with remove ticked takes it out later);
+  6. deletes the build from the database: wiki.instances and, with it, its documents,
      pages, links, page sources and knowledge-graph copy (they all cascade).
 The database copy goes last, so if WeKnora can't be reached nothing is lost track of: run
 it again later.
@@ -49,6 +53,8 @@ from ...db import apply_migrations, connect
 from ...llm import gateway_status
 from ...weknora import WeKnora
 from ..kgraph import GraphUnavailable, delete_graph
+from ..neo4j_copy import open_driver as open_analysis_graph
+from ..neo4j_copy import remove_build as remove_analysis_copy
 from ..wiki_store import get_instance, release_build, runner
 
 COUNTS_SQL = """
@@ -173,10 +179,21 @@ def main(instance_id: str, confirm: str = "", stop_model_job: bool = True):
     else:
         model = "left your model job running"
 
+    try:
+        driver = open_analysis_graph()
+        try:
+            remove_analysis_copy(driver, instance_id)
+        finally:
+            driver.close()
+        analysis = "removed its copy from the analysis graph"
+    except GraphUnavailable as error:
+        analysis = f"couldn't reach the analysis graph ({error}); remove it with f/dhr/O2/to_neo4j"
+
     with connect() as conn:
         conn.execute("DELETE FROM wiki.instances WHERE instance_id = %s", (instance_id,))
     print(
-        f"Deleted {instance_id} ({build['name']}): {weknora}; {graph}; {flow}; {model}", flush=True
+        f"Deleted {instance_id} ({build['name']}): {weknora}; {graph}; {analysis}; {flow}; {model}",
+        flush=True,
     )
     return {
         "instance_id": instance_id,
@@ -184,6 +201,7 @@ def main(instance_id: str, confirm: str = "", stop_model_job: bool = True):
         "pipeline": flow,
         "weknora": weknora,
         "graph_database": graph,
+        "analysis_graph": analysis,
         "model_job": model,
         "database": {
             "documents": n_documents,
