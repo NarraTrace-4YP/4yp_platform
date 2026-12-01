@@ -196,3 +196,25 @@ def test_one_neo4j_serves_weknora_and_the_browser_behind_caddy():
 def test_the_copy_only_deletes_its_own_labels():
     for cypher in nc.delete_statements():
         assert re.match(r"MATCH \(n:(Entity|Page|Review|Build) \{instance_id: \$id\}\)", cypher)
+
+
+def test_the_browser_opens_ready_to_connect_with_the_team_login():
+    caddy = (ROOT / "caddy" / "Caddyfile").read_text(encoding="utf-8")
+    block = caddy.split("://neo4j.{$DOMAIN} {", 1)[1]
+    assert "redir @page /browser/?connectURL={neo4j_scheme}%3A%2F%2Fteam%40" in block
+    assert "https neo4j%2Bs 443" in block  # encrypted over HTTPS; "+" written as %2B
+    assert "header Accept *text/html*" in block  # drivers' JSON discovery isn't redirected
+    compose = (ROOT / "compose.yaml").read_text(encoding="utf-8")
+    assert 'NEO4J_browser_retain__connection__credentials: "true"' in compose
+    assert 'NEO4J_browser_credential__timeout: "0"' in compose
+
+
+def test_team_sync_makes_the_shared_login_without_passwords_on_the_command_line():
+    team = (ROOT / "server" / "team.sh").read_text(encoding="utf-8")
+    assert "ensure_graph_login" in team and "add_graph_login" in team
+    assert "CREATE USER team SET PLAINTEXT PASSWORD \\$pw CHANGE NOT REQUIRED" in team
+    shell = team.split("graph_shell() {", 1)[1].split("\n}", 1)[0]
+    assert "read -r NEO4J_PASSWORD" in shell and " -p " not in shell
+    assert "NEO4J_TEAM_PASSWORD:12" in (ROOT / "server" / "weknora.sh").read_text(encoding="utf-8")
+    for example in (".env.example", ".env.local.example"):
+        assert "NEO4J_TEAM_PASSWORD=" in (ROOT / example).read_text(encoding="utf-8")

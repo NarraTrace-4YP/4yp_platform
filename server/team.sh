@@ -10,6 +10,11 @@
 # password. The password is written to ~/ACCOUNTS.txt in their home folder on the server.
 # People whose ACCOUNTS.txt was made before WeKnora was added get a WeKnora login with their
 # existing password, and a WeKnora line added to the file.
+# Neo4j Browser (neo4j.<domain>) has one login for the whole team, "team" with
+# NEO4J_TEAM_PASSWORD from .env (Rowan, 1 Dec 2026): sync makes it and adds it to everyone's
+# ACCOUNTS.txt. Community edition can't give each person their own permissions, and the
+# login can't be taken from one person alone: to shut someone out, change
+# NEO4J_TEAM_PASSWORD in .env and run sync again (it updates the login and every file).
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -151,11 +156,58 @@ add_weknora_login() { # user
 	echo "  $user: WeKnora login created (in /home/$user/ACCOUNTS.txt)"
 }
 
+graph_running() {
+	[[ "$(docker inspect -f '{{.State.Health.Status}}' "$(compose ps -q weknora-neo4j 2>/dev/null)" 2>/dev/null)" == healthy ]]
+}
+
+# cypher-shell inside weknora-neo4j, as the given login. The password is the first line of
+# standard input and the statements follow it, so no password appears in the process list
+# (teammates with server logins can read that).
+graph_shell() { # cypher-shell arguments...
+	compose exec -T weknora-neo4j bash -c \
+		'IFS= read -r NEO4J_PASSWORD; export NEO4J_PASSWORD; exec cypher-shell -a bolt://localhost:7687 "$@"' \
+		_ "$@"
+}
+
+# Makes the shared "team" Neo4j login, or resets its password to NEO4J_TEAM_PASSWORD when it
+# has changed. Uses the neo4j admin login (WEKNORA_GRAPH_PASSWORD).
+ensure_graph_login() {
+	if printf '%s\nRETURN 1;\n' "$NEO4J_TEAM_PASSWORD" | graph_shell -u team &>/dev/null; then
+		return 0
+	fi
+	printf "%s\n:param pw => '%s'\nDROP USER team IF EXISTS;\nCREATE USER team SET PLAINTEXT PASSWORD \$pw CHANGE NOT REQUIRED;\n" \
+		"$WEKNORA_GRAPH_PASSWORD" "$NEO4J_TEAM_PASSWORD" | graph_shell -u neo4j -d system >/dev/null || return 1
+	printf '%s\nRETURN 1;\n' "$NEO4J_TEAM_PASSWORD" | graph_shell -u team &>/dev/null || return 1
+	echo "Neo4j Browser: the shared team login is ready."
+}
+
+# Writes the shared Neo4j login into someone's ACCOUNTS.txt, replacing any older copy (so a
+# changed password reaches everyone).
+add_graph_login() { # user
+	local file="/home/$1/ACCOUNTS.txt"
+	sed -i '/^  Neo4j:/,+2d' "$file"
+	{
+		printf '  Neo4j:     https://neo4j.%s   (opens ready to connect; asks once per browser)\n' "$DOMAIN"
+		printf '             username: team   password: %s\n' "$NEO4J_TEAM_PASSWORD"
+		printf '             (one login shared by the whole team)\n'
+	} >>"$file"
+}
+
 sync_team() {
-	local gh role user keys admin app_logins=yes weknora_logins=yes admins_with_keys=0
+	local gh role user keys admin app_logins=yes weknora_logins=yes graph_logins=yes admins_with_keys=0
 	if ! wk_running; then
 		weknora_logins=no
 		echo "WeKnora isn't running yet, so no WeKnora logins this time."
+	fi
+	if [[ -z "${NEO4J_TEAM_PASSWORD:-}" ]]; then
+		graph_logins=no
+		echo "No NEO4J_TEAM_PASSWORD in .env yet (server/weknora.sh env makes it), so no Neo4j login."
+	elif ! graph_running; then
+		graph_logins=no
+		echo "Neo4j isn't running yet, so no Neo4j login this time."
+	elif ! ensure_graph_login; then
+		graph_logins=no
+		echo "Couldn't make the Neo4j team login (see above); everyone else's logins are unaffected." >&2
 	fi
 	if ! services_running; then
 		app_logins=no
@@ -211,6 +263,9 @@ sync_team() {
 		fi
 		if [[ $weknora_logins == yes && -f "/home/$user/ACCOUNTS.txt" ]]; then
 			add_weknora_login "$user"
+		fi
+		if [[ $graph_logins == yes && -f "/home/$user/ACCOUNTS.txt" ]]; then
+			add_graph_login "$user"
 		fi
 	done 3<"$TEAM_FILE"
 

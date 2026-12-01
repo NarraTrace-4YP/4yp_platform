@@ -5,7 +5,7 @@ finished wiki build's knowledge graph and wiki graph are also copied in, under l
 their own, for exploring and analysing with Cypher and Neo4j's Graph Data Science (GDS)
 library.
 
-- **Where:** Neo4j Browser at `https://neo4j.<domain>/browser/`
+- **Where:** Neo4j Browser at `https://neo4j.<domain>`
 - **Service:** `weknora-neo4j` in `compose.yaml` (Neo4j community edition, with the APOC and
   GDS plugins).
 - **What fills it:** `f/dhr/O2/to_neo4j`, the last step of the O2 pipeline. It can also be run
@@ -22,14 +22,26 @@ Two kinds of nodes share the database:
 
 ## Logging in
 
-1. Open `https://neo4j.<domain>/browser/`.
-2. Connect URL: `neo4j+s://neo4j.<domain>:443`
-3. Username: `neo4j`
-4. Password: `WEKNORA_GRAPH_PASSWORD` in `/opt/dhr/.env` on the server. Ask an admin.
+The whole team shares one login, `team`. Its password is in your `~/ACCOUNTS.txt` on the
+server, under Neo4j.
 
-The community edition has a single login, the same one WeKnora uses, and it can change
-anything, WeKnora's nodes included. Do your experiments in GDS's in-memory graphs or on new
-labels of your own, and never run a query that deletes or edits without a label filter.
+1. Open `https://neo4j.<domain>`. The connection is already filled in
+   (`neo4j+s://team@neo4j.<domain>:443`).
+2. Type the password once and connect.
+
+From then on that web browser reconnects by itself on every visit. Neo4j keeps the login in
+the browser (`browser.retain_connection_credentials`, no time limit). Use `:server disconnect`
+to forget it, for example on a shared computer.
+
+Server admins also have the `neo4j` login (`WEKNORA_GRAPH_PASSWORD` in `.env`), which WeKnora
+and Windmill use. The team login is made and kept up to date by `server/team.sh sync` (run by
+`server/update.sh`) from `NEO4J_TEAM_PASSWORD` in `.env`. To change it, for example to shut
+out someone who has left, change that value and run `sudo server/team.sh sync`. That updates
+the login and everyone's `ACCOUNTS.txt`.
+
+The community edition has no permissions, so both logins can change anything, WeKnora's
+nodes included. Do your experiments in GDS's in-memory graphs or on new labels of your own,
+and never run a query that deletes or edits without a label filter.
 
 ## Copying builds in
 
