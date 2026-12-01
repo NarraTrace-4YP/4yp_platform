@@ -193,8 +193,9 @@ services:
 
   # The LLM gateway: an OpenAI-style API to the model on Blythe, for the team's code
   # (gateway/README.md). Each call runs on the caller's own Blythe account, found from their
-  # Windmill token. Only reachable inside the server: Windmill scripts use
-  # http://llm-gateway:8000/v1, laptops an SSH tunnel to 127.0.0.1:8100. Never public.
+  # Windmill token (or, for WeKnora, their gateway key: gateway/keys.py). Only reachable
+  # inside the server: Windmill scripts use http://llm-gateway:8000/v1, laptops an SSH tunnel
+  # to 127.0.0.1:8100. Never public.
   llm-gateway:
     build:
       context: .
@@ -219,7 +220,8 @@ services:
   # uploaded reviews into linked entity, concept and summary pages with a graph view.
   # Public at weknora.<DOMAIN> through Caddy, with the logins server/team.sh makes (new
   # sign-ups are blocked in the Caddyfile). Its models are added by each person on its
-  # website, pointing at the LLM gateway with their own Windmill token. See docs/weknora.md.
+  # website, pointing at the LLM gateway with their own gateway key (made by the O2 pipeline:
+  # gateway/keys.py). See docs/weknora.md.
   # To upgrade, change v0.9.0 on all three images together.
   #
   # Creates WeKnora's own database and login inside the shared Postgres, then exits. It
@@ -268,7 +270,10 @@ services:
       start_period: 60s
 
   weknora-app:
-    image: wechatopenai/weknora-app:v0.9.0
+    # Tencent's v0.9.0 with our patch compiled in (server/weknora-app: Dockerfile, README.md,
+    # narratrace.patch). The first build after merging takes a while; later ones are cached.
+    build: ./server/weknora-app
+    image: narratrace/weknora-app:v0.9.0-nt1
     restart: unless-stopped
     environment:
       GIN_MODE: release
@@ -276,6 +281,12 @@ services:
       TZ: Europe/London
       # Wiki pages, summaries and questions are written in English.
       WEKNORA_LANGUAGE: en-US
+      # Fix (1 Dec 2026): how many characters of each review the wiki reads (our patch;
+      # Tencent's fixed 32,768 cut most DHRs short). 300,000 characters is about 75,000
+      # tokens, which leaves room in the model's 131,072-token window for WeKnora's own
+      # instructions and its 32,768-token reply allowance. Raise it only with a bigger window,
+      # or the model server refuses the call. f/dhr/O2/kb_settings.py repeats the number.
+      WEKNORA_WIKI_MAX_CONTENT_CHARS: "300000"
       # Fix (25 Nov 2026, problem review "O2 builds slow each other down"):
       # Problem: with several wikis building at once, every build slowed to a crawl, even
       # though each person's build calls their own model on their own Blythe job.

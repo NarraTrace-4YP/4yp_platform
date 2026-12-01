@@ -121,6 +121,15 @@ def gateway_start(model: str = MODEL) -> dict:
     return _gateway("post", "/start", {"model": model})
 
 
+def gateway_key() -> str:
+    """Your gateway key (ntk_...), the API key of your WeKnora model entry (1 Dec 2026: it
+    replaces the Windmill token made for each person, which a Windmill job can't make). Asked
+    for with your own Windmill token; the gateway also keeps a fresh copy of your Blythe set-up
+    for the calls WeKnora makes with the key. Raises with the reason (e.g. Blythe variables
+    missing) if it can't."""
+    return _gateway("post", "/keys")["key"]
+
+
 def gateway_refresh(model: str = MODEL) -> dict:
     """Your job for one model, asking Blythe first: job_state (llm_serve's: None while queued,
     then loading, waiting = ready, answering), slurm (SLURM's state and reason, e.g. PENDING /

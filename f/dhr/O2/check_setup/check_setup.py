@@ -22,8 +22,8 @@ Fix (29 Nov 2026, problem "duplicate WeKnora model entries"): this used to copy 
 entry for each model chosen. Solution: one entry per person, switched to each build's model.
 
 Returns the WeKnora model id the later steps use, each review's size, how many reviews are
-longer than WeKnora's wiki reads (it uses only the first 32,768 characters of each file;
-each review is uploaded whole, as one file), and a rough count of the model calls the build
+longer than WeKnora's wiki reads (it uses only the first WEKNORA_WIKI_READ_LIMIT characters
+of each file, 300,000 since 1 Dec 2026; each review is uploaded whole, as one file), and a rough count of the model calls the build
 will make.
 """
 
@@ -114,7 +114,7 @@ def main(
         "n_reviews": len(chosen),
         "n_files": n_files,
         "total_chars": total,
-        # WeKnora's wiki builder uses only the first 32,768 characters of these reviews.
+        # WeKnora's wiki builder uses only the first WEKNORA_WIKI_READ_LIMIT characters of these.
         "n_longer_than_wiki_reads": sum(1 for s in sizes if not s["wiki_reads_all"]),
         # Rough: WeKnora's chunks are cut at sentence and heading ends, so counts vary.
         "estimate": {

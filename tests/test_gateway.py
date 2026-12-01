@@ -730,3 +730,84 @@ def test_each_weknora_step_is_recognised_from_its_prompt():
         "messages": [{"role": "user", "content": [{"type": "text", "text": "<page_metadata>"}]}]
     }
     assert purpose(parts) == "page_write"
+
+
+# ---------------------------------------------------------------- gateway keys (WeKnora)
+
+
+def fake_load_account(user, get_variable):
+    """Reads the variables the real one reads, without checking an SSH key or 2FA secret."""
+    found = {}
+    for name in (
+        "blythe_username",
+        "blythe_ssh_key",
+        "blythe_key_passphrase",
+        "blythe_totp_secret",
+    ):
+        try:
+            found[name] = get_variable(f"u/{user}/{name}")
+        except Exception:  # noqa: BLE001 - as load_account: a missing variable
+            found[name] = None
+    if not found["blythe_ssh_key"]:
+        raise BlytheError(f"{user} has no Blythe account set up in Windmill")
+    return found
+
+
+def test_weknora_gets_a_gateway_key_and_its_calls_run_on_the_owners_account(setup, monkeypatch):
+    """1 Dec 2026: WeKnora entries use a gateway key, not a Windmill token. A key is handed
+    out only to the owner's own Windmill token, and calls made with it run as the owner."""
+    import gateway.app as app_module
+
+    monkeypatch.setattr(app_module, "load_account", fake_load_account)
+    client, accounts, gateway = setup
+    reply = client.post("/keys", headers={"Authorization": "Bearer tok-ks"})
+    assert reply.status_code == 200, reply.text
+    key = reply.json()["key"]
+    assert reply.json()["user"] == "ks0610" and key.startswith("ntk_ks0610_")
+    assert client.post("/keys", headers={"Authorization": "Bearer tok-ks"}).json()["key"] == key
+
+    answered = chat(client, token=key)
+    assert answered.status_code == 200, answered.text
+    assert accounts["ks0610"].logins == [key] and accounts["rshields2004"].logins == []
+
+    # The copy of the Blythe set-up behind the key: encrypted, and only the owner's.
+    stored = gateway.keys.variables("ks0610")
+    assert stored["u/ks0610/blythe_ssh_key"] == "value of blythe_ssh_key"
+    raw = (gateway.data / "keys" / "accounts" / "ks0610.enc").read_bytes()
+    assert b"blythe_ssh_key" not in raw
+    read = gateway.variable_reader("ks0610", key)
+    assert read("u/ks0610/blythe_totp_secret") == "value of blythe_totp_secret"
+    with pytest.raises(KeyError):
+        read("u/rshields2004/blythe_ssh_key")
+    with pytest.raises(BlytheError, match="no copy"):
+        gateway.variable_reader("rshields2004", gateway.keys.key("rshields2004"))
+
+
+def test_a_gateway_key_cant_be_forged_or_used_to_get_another(setup, monkeypatch):
+    import gateway.app as app_module
+
+    monkeypatch.setattr(app_module, "load_account", fake_load_account)
+    client, accounts, gateway = setup
+    key = client.post("/keys", headers={"Authorization": "Bearer tok-ks"}).json()["key"]
+    forged = key.replace("ntk_ks0610_", "ntk_rshields2004_")
+    assert chat(client, token=forged).status_code == 401
+    assert chat(client, token=key[:-1] + ("0" if key[-1] != "0" else "1")).status_code == 401
+    assert client.post("/keys", headers={"Authorization": f"Bearer {key}"}).status_code == 403
+    assert accounts["rshields2004"].logins == []
+
+    # A new secret (the file deleted, the gateway restarted) cancels every key.
+    (gateway.data / "keys" / "secret").unlink()
+    assert chat(client, token=key).status_code == 401
+
+
+def test_no_key_without_a_complete_blythe_set_up(setup, monkeypatch):
+    import gateway.app as app_module
+
+    def incomplete(user, get_variable):
+        raise BlytheError(f"{user} has no Blythe account set up in Windmill")
+
+    monkeypatch.setattr(app_module, "load_account", incomplete)
+    client, _, gateway = setup
+    reply = client.post("/keys", headers={"Authorization": "Bearer tok-ks"})
+    assert reply.status_code == 400 and "Blythe" in reply.json()["error"]["message"]
+    assert gateway.keys.variables("ks0610") is None

@@ -107,6 +107,14 @@ def test_the_default_instructions_fit_weknoras_limit():
     assert len(EXTRACTION.encode()) <= 4000 and len(CONTENT.encode()) <= 4000
 
 
+@pytest.fixture(autouse=True)
+def gateway_key_stand_in(monkeypatch):
+    """model_entry asks the LLM gateway for the runner's key (1 Dec 2026); not in tests."""
+    from f.dhr import weknora
+
+    monkeypatch.setattr(weknora, "gateway_key", lambda: "ntk_runner_sig")
+
+
 def fake_weknora(handler, shared=False):
     return WeKnora(
         key="k",
@@ -448,12 +456,29 @@ def long_review(n_sections=12, paragraphs=6, words=60):
 
 
 def test_a_long_review_is_uploaded_whole():
-    from f.dhr.O2.kb_settings import WEKNORA_WIKI_READ_LIMIT
-
     blocks, levels = long_review()
     text, _ = reviews.render_markdown("R", blocks, levels)
-    assert len(text) > WEKNORA_WIKI_READ_LIMIT // 8 and text.startswith("# R\n")
+    assert len(text) > 20_000 and text.startswith("# R\n")
     assert not hasattr(reviews, "split_into_parts")
+
+
+def test_the_wiki_read_limit_matches_the_server():
+    """kb_settings repeats WeKnora's WEKNORA_WIKI_MAX_CONTENT_CHARS (our patched image, 1 Dec
+    2026), and it fits the model's window with WeKnora's 32,768-token reply allowance."""
+    from pathlib import Path
+
+    import yaml
+
+    from f.dhr.O2.kb_settings import WEKNORA_WIKI_READ_LIMIT
+    from gateway.sessions import MODELS
+
+    compose = yaml.safe_load((Path(__file__).parents[1] / "compose.yaml").read_text())
+    app = compose["services"]["weknora-app"]
+    assert int(app["environment"]["WEKNORA_WIKI_MAX_CONTENT_CHARS"]) == WEKNORA_WIKI_READ_LIMIT
+    assert app["build"] == "./server/weknora-app"
+    smallest_window = min(m["max_model_len"] for m in MODELS.values())
+    # About 4 characters a token, plus 8,000 tokens for WeKnora's own instructions.
+    assert WEKNORA_WIKI_READ_LIMIT / 4 + 8_000 + 32_768 <= smallest_window
 
 
 def test_knowledge_base_settings_are_checked():
@@ -1442,7 +1467,8 @@ def test_one_entry_per_person_is_reused_for_every_model_never_copied():
 
     fake.calls.clear()
     assert wk.model_entry(BF16, user="rshields2004")["id"] == "m1"
-    assert fake.calls == [("GET", "/api/v1/models")]  # already right: nothing changed
+    # already right: nothing changed but the key, set again at every build
+    assert fake.calls == [("GET", "/api/v1/models"), ("PUT", "/api/v1/models/m1/credentials")]
 
     assert wk.model_entry(BF16_GRAPHS, user="rshields2004")["id"] == "m1"
     assert hand_made["name"] == "qwen-27b-bf16-graphs"
@@ -1542,14 +1568,12 @@ def test_one_build_at_a_time_per_person():
     assert entry["parameters"]["custom_headers"] == {"X-NarraTrace-Build": "wiki-1"}
 
 
-def test_with_no_entry_at_all_one_is_made_from_scratch_with_a_new_token():
-    """26 Nov 2026: nobody needs to add a model in WeKnora by hand."""
-    from datetime import date, timedelta
-
+def test_with_no_entry_at_all_one_is_made_with_the_gateway_key():
+    """1 Dec 2026: nobody sets WeKnora up. The entry is made with the runner's gateway key,
+    not a Windmill token (which a Windmill job can't make)."""
     fake = FakeModels([])
     wk = fake_weknora(fake, shared=True)
-    until = date.today() + timedelta(days=365)
-    entry = wk.model_entry(BF16, user="ks0610", new_token=lambda: ("tok-new", until))
+    entry = wk.model_entry(BF16, user="ks0610", new_key=lambda: "ntk_ks0610_abc")
     assert entry["name"] == "qwen-27b-bf16" and entry["display_name"] == "Qwen (ks0610)"
     assert entry["parameters"] == {
         "base_url": "http://llm-gateway:8000/v1",
@@ -1557,39 +1581,29 @@ def test_with_no_entry_at_all_one_is_made_from_scratch_with_a_new_token():
         "context_window": 131072,
         "max_concurrency": 64,
     }
-    assert fake.keys[entry["id"]] == "tok-new"
-    assert f"valid until {until.isoformat()}" in entry["description"]
+    assert fake.keys[entry["id"]] == "ntk_ks0610_abc"
+    assert "valid until" not in entry["description"]
 
-    # Switching model keeps the token's end date in the description, and makes nothing new.
-    switched = wk.model_entry(BF16_GRAPHS, user="ks0610", new_token=lambda: pytest.fail("new"))
+    # Every build sets the key again (so an entry still holding an old Windmill token is
+    # switched over) and makes nothing new.
+    fake.keys[entry["id"]] = "an old Windmill token"
+    switched = wk.model_entry(BF16_GRAPHS, user="ks0610", new_key=lambda: "ntk_ks0610_abc")
     assert switched["id"] == entry["id"] and len(fake.models) == 1
-    assert f"valid until {until.isoformat()}" in switched["description"]
+    assert fake.keys[entry["id"]] == "ntk_ks0610_abc"
 
-    # A month before the token ends, the pipeline gives the entry a new one.
-    soon = (date.today() + timedelta(days=10)).isoformat()
-    stored = fake.models[0]
-    stored["description"] = stored["description"].replace(until.isoformat(), soon)
-    later = date.today() + timedelta(days=365)
-    renewed = wk.model_entry(BF16_GRAPHS, user="ks0610", new_token=lambda: ("tok-2", later))
-    assert fake.keys[entry["id"]] == "tok-2" and later.isoformat() in renewed["description"]
-    calls = len(fake.calls)
-    wk.model_entry(BF16_GRAPHS, user="ks0610", new_token=lambda: pytest.fail("renewed too soon"))
-    assert len(fake.calls) == calls + 1  # just the look
+    def no_key():
+        raise RuntimeError("ks0610 has no Blythe account set up in Windmill")
 
-    def no_token():
-        raise RuntimeError("job tokens can't make tokens")
+    with pytest.raises(WeKnoraError, match="blythe_check"):
+        wk.model_entry(BF16, user="someone_new", new_key=no_key)
+    assert len(fake.models) == 1  # nothing made without a key
 
-    with pytest.raises(WeKnoraError, match="Couldn't make a Windmill token"):
-        wk.model_entry(BF16, user="someone_new", new_token=no_token)
-
-    made = wk.model_entry(BF16, user="newcomer", new_token=lambda: ("t", until), build="w9")
+    made = wk.model_entry(BF16, user="newcomer", new_key=lambda: "ntk_n_x", build="w9")
     assert made["parameters"]["custom_headers"] == {"X-NarraTrace-Build": "w9"}
 
 
 def test_making_an_entry_is_never_retried():
     """A retried POST /models after a lost answer could make a second entry."""
-    from datetime import date
-
     calls = []
 
     def handler(request):
@@ -1600,7 +1614,7 @@ def test_making_an_entry_is_never_retried():
 
     wk = fake_weknora(handler, shared=True)
     with pytest.raises(WeKnoraError, match="502"):
-        wk.model_entry(BF16, user="ks0610", new_token=lambda: ("t", date.today()))
+        wk.model_entry(BF16, user="ks0610", new_key=lambda: "ntk_ks0610_abc")
     assert calls.count("POST") == 1
 
 
@@ -1618,32 +1632,23 @@ def test_a_models_entry_follows_the_gateways_numbers():
     assert made["parameters"] == {"context_window": 131072, "max_concurrency": 64}
 
 
-def test_the_token_comes_from_the_windmill_client(monkeypatch):
-    """wmill 1.875 has no wmill.create_token (26 Nov 2026): the client's, else the API."""
-    import sys
-    import types
+def test_the_key_comes_from_the_gateway(monkeypatch):
+    """The runner's gateway key is asked for with their own Windmill token (POST /keys)."""
+    from f.dhr import llm
 
-    from f.dhr import weknora
-
-    posted = []
-
-    class OldClient:
-        def post(self, endpoint, json=None):
-            posted.append((endpoint, json))
-            return types.SimpleNamespace(text='"tok-api"')
-
-    class NewClient(OldClient):
-        def create_token(self, duration):
-            return f"tok-{duration.days}"
-
-    fake = types.ModuleType("wmill")
-    fake.Windmill = NewClient
-    monkeypatch.setitem(sys.modules, "wmill", fake)
-    assert weknora.make_gateway_token()[0] == "tok-365" and posted == []
-    fake.Windmill = OldClient
-    token, until = weknora.make_gateway_token()
-    assert token == "tok-api" and posted[0][0] == "/users/tokens/create"
-    assert posted[0][1]["label"] == "NarraTrace WeKnora model entries"
+    asked = []
+    monkeypatch.setattr(
+        llm,
+        "_gateway",
+        lambda method, path, params=None: (
+            asked.append((method, path))
+            or {
+                "user": "ks0610",
+                "key": "ntk_ks0610_abc",
+            }
+        ),
+    )
+    assert llm.gateway_key() == "ntk_ks0610_abc" and asked == [("post", "/keys")]
 
 
 def test_each_builds_model_calls_are_kept_against_a_real_database(monkeypatch):

@@ -1,0 +1,307 @@
+diff --git a/internal/agent/prompts_wiki.go b/internal/agent/prompts_wiki.go
+index 57f7733..107cea0 100644
+--- a/internal/agent/prompts_wiki.go
++++ b/internal/agent/prompts_wiki.go
+@@ -7,6 +7,11 @@ package agent
+ // batch, when the KB still has no folders to anchor on). The result is applied
+ // in reduce only to pages that don't already have a category, so user edits and
+ // previously-filed pages are never churned.
++//
++// NarraTrace (1 Dec 2026): the examples below were all Chinese. Problem: with the wiki set
++// to English, Qwen still sometimes copied them and made Chinese folder names, and because
++// the prompt says to reuse existing labels exactly, one Chinese folder spread. Fix: English
++// examples (the "Write ALL folder labels in {{.Language}}" rule is unchanged).
+ const WikiTaxonomyPlanPrompt = `You are organizing a wiki knowledge base into a navigation directory. Assign each item below to a directory path (category) so the whole set lands on ONE coherent tree.
+ 
+ <existing_folders>
+@@ -21,12 +26,12 @@ const WikiTaxonomyPlanPrompt = `You are organizing a wiki knowledge base into a
+ For every item, output a category path: an array of folder labels from broad to narrow (at most 2 levels). The category classifies WHAT the item fundamentally IS (the stable library "shelf" it always sits on), never the role it plays in one document.
+ 
+ How to choose a path for each item:
+-1. If an existing folder in <existing_folders> fits, REUSE its EXACT label (character-for-character). Do NOT invent a synonym folder (e.g. do NOT create "春节习俗" when "春节 / 传统习俗" already fits).
+-2. If NO existing folder fits, CREATE a new, broad, durable folder for it (e.g. an organization → "组织", a legal idea → "法律概念", a place → "地点"). The directory does not have to stay small — most items DO have a natural home, so coin a sensible top-level folder rather than leaving them unfiled. Group items of the SAME kind under the SAME new folder so the tree stays coherent.
++1. If an existing folder in <existing_folders> fits, REUSE its EXACT label (character-for-character). Do NOT invent a synonym folder (e.g. do NOT create "Police Forces" when "Organisations / Police" already fits).
++2. If NO existing folder fits, CREATE a new, broad, durable folder for it (e.g. an organization → "Organisations", a legal idea → "Legal Concepts", a place → "Places"). The directory does not have to stay small — most items DO have a natural home, so coin a sensible top-level folder rather than leaving them unfiled. Group items of the SAME kind under the SAME new folder so the tree stays coherent.
+ 3. Only give an empty path [] when an item genuinely belongs to NO durable subject at all. This must be RARE. The absence of a matching existing folder is NOT a reason for []; create a folder instead.
+ 
+ Other rules:
+-- Group items of the SAME kind under the SAME folder at the SAME depth. Do not file one equivalent item a level deeper than its siblings (e.g. avoid "地点 / 地址 / Address1" next to "地点 / Address2" — pick one consistent depth for equivalent items).
++- Group items of the SAME kind under the SAME folder at the SAME depth. Do not file one equivalent item a level deeper than its siblings (e.g. avoid "Places / Addresses / Address1" next to "Places / Address2" — pick one consistent depth for equivalent items).
+ - Prefer a single broad top-level folder; add a second level only for a genuinely durable sub-domain shared by several items.
+ - Do NOT use the item type ("entity"/"concept") as a folder. Do NOT put slashes inside a single label.
+ - Every item slug in <items> MUST appear exactly once in the output.
+@@ -40,8 +45,8 @@ Other rules:
+ Output format:
+ {
+   "assignments": [
+-    {"slug": "entity/zhang-san", "path": ["人物"]},
+-    {"slug": "concept/spring-festival", "path": ["节日", "传统节日"]}
++    {"slug": "entity/jane-smith", "path": ["People"]},
++    {"slug": "concept/coercive-control", "path": ["Forms of Abuse", "Psychological Abuse"]}
+   ]
+ }`
+ 
+diff --git a/internal/application/service/wiki_ingest.go b/internal/application/service/wiki_ingest.go
+index 9445a62..8861d62 100644
+--- a/internal/application/service/wiki_ingest.go
++++ b/internal/application/service/wiki_ingest.go
+@@ -38,8 +38,8 @@ import (
+ var ErrWikiIngestConcurrent = errors.New("concurrent wiki task active")
+ 
+ const (
+-	// maxContentForWiki limits the document content sent to LLM for wiki generation
+-	maxContentForWiki = 32768
++	// maxContentForWiki (the document content sent to the LLM for wiki generation) is
++	// now set by WEKNORA_WIKI_MAX_CONTENT_CHARS: see wiki_narratrace.go (NarraTrace).
+ 
+ 	// --- Phase 3: concurrent per-KB batches (standard/Redis mode) ---------
+ 	//
+diff --git a/internal/application/service/wiki_ingest_batch.go b/internal/application/service/wiki_ingest_batch.go
+index edf2008..6d8a516 100644
+--- a/internal/application/service/wiki_ingest_batch.go
++++ b/internal/application/service/wiki_ingest_batch.go
+@@ -1222,7 +1222,8 @@ func (s *wikiIngestService) ProcessWikiFinalize(ctx context.Context, t *asynq.Ta
+ 
+ 	if len(affectedSlugs) > 0 {
+ 		s.cleanDeadLinks(ctx, payload.KnowledgeBaseID, affectedSlugs, batchCtx)
+-		s.injectCrossLinks(ctx, payload.KnowledgeBaseID, affectedSlugs, freshRefs, batchCtx)
++		// NarraTrace: link across the whole wiki, not just this batch (wiki_narratrace.go).
++		s.injectCrossLinksWholeWiki(ctx, payload.KnowledgeBaseID, affectedSlugs, freshRefs, batchCtx)
+ 	}
+ 
+ 	// A retract may leave one or more generated folders empty. Do not prune
+@@ -1379,8 +1380,8 @@ func (s *wikiIngestService) mapOneDocument(
+ 		chunks,
+ 	)
+ 	rawRuneCount := len([]rune(content))
+-	if len([]rune(content)) > maxContentForWiki {
+-		content = string([]rune(content)[:maxContentForWiki])
++	if limit := maxContentForWiki(); rawRuneCount > limit { // NarraTrace: limit from the environment
++		content = string([]rune(content)[:limit])
+ 	}
+ 	logger.Infof(ctx, "wiki ingest: doc %s chunks=%d content_len(raw=%d,truncated=%d)", knowledgeID, len(chunks), rawRuneCount, len([]rune(content)))
+ 
+diff --git a/internal/application/service/wiki_ingest_dedup.go b/internal/application/service/wiki_ingest_dedup.go
+index 0eb678f..ccc5663 100644
+--- a/internal/application/service/wiki_ingest_dedup.go
++++ b/internal/application/service/wiki_ingest_dedup.go
+@@ -34,7 +34,12 @@ const (
+ 	// always the top hit. A tight K keeps each item's <candidates> list in
+ 	// the dedup prompt short, which improves the model's precision and cuts
+ 	// tokens, at negligible recall cost.
+-	dedupCandidateTopK = 5
++	//
++	// NarraTrace (1 Dec 2026): 5 -> 10. Problem: across 100 reviews the same agency is
++	// written many ways ("Wiltshire Police", "Police (Wiltshire)", "the police force"), and
++	// with only 5 look-alikes the real match was often not offered, so duplicate pages were
++	// made. A few more candidates per item cost a slightly longer dedup prompt.
++	dedupCandidateTopK = 10
+ 
+ 	// dedupCandidateScoreFloor is the Jaccard floor. Pairs at or above
+ 	// this similarity are always included regardless of the top-K cap.
+diff --git a/internal/application/service/wiki_narratrace.go b/internal/application/service/wiki_narratrace.go
+new file mode 100644
+index 0000000..fdd094e
+--- /dev/null
++++ b/internal/application/service/wiki_narratrace.go
+@@ -0,0 +1,155 @@
++package service
++
++// NarraTrace changes to WeKnora v0.9.0 (1 Dec 2026). Kept in this one file where possible,
++// so the patch is easy to carry to a new WeKnora version. Each change says the problem, why
++// it matters, and the fix. The patch also edits wiki_ingest.go (the constant below is now a
++// variable), wiki_ingest_batch.go (calls injectCrossLinksWholeWiki), wiki_ingest_dedup.go
++// (dedupCandidateTopK) and the folder-planning prompt's examples (English).
++
++import (
++	"context"
++	"os"
++	"strconv"
++	"strings"
++	"sync"
++
++	"github.com/Tencent/WeKnora/internal/logger"
++	"github.com/Tencent/WeKnora/internal/types"
++)
++
++// ── 1. How much of each document the wiki reads ──────────────────────────
++//
++// Problem: the wiki builder kept only the first 32,768 characters of a document
++// (maxContentForWiki, a fixed constant). Why: Domestic Homicide Reviews are typically
++// 100,000+ characters, so most of each review never reached the model: no pages, no links,
++// no citations for anything past the opening sections. Fix: the limit is read from
++// WEKNORA_WIKI_MAX_CONTENT_CHARS at start-up (default: the original 32,768). Set it to fit
++// the model's context window: the document plus WeKnora's own instructions plus the reply
++// budget (wikiLLMMaxTokens, 32,768 tokens) must fit, or the model server refuses the call.
++
++const (
++	wikiMaxContentEnv     = "WEKNORA_WIKI_MAX_CONTENT_CHARS"
++	wikiMaxContentDefault = 32768
++	wikiMaxContentFloor   = 4096
++)
++
++var (
++	maxContentForWikiOnce  sync.Once
++	maxContentForWikiValue int
++)
++
++// maxContentForWiki is the limit, read once, on first use (not at package start-up, so the
++// warning below goes through the configured logger).
++func maxContentForWiki() int {
++	maxContentForWikiOnce.Do(func() { maxContentForWikiValue = wikiMaxContentFromEnv() })
++	return maxContentForWikiValue
++}
++
++func wikiMaxContentFromEnv() int {
++	raw := strings.TrimSpace(os.Getenv(wikiMaxContentEnv))
++	if raw == "" {
++		return wikiMaxContentDefault
++	}
++	n, err := strconv.Atoi(raw)
++	if err != nil || n < wikiMaxContentFloor {
++		logger.Warnf(context.Background(),
++			"wiki: ignoring %s=%q (want a whole number >= %d); using %d",
++			wikiMaxContentEnv, raw, wikiMaxContentFloor, wikiMaxContentDefault)
++		return wikiMaxContentDefault
++	}
++	return n
++}
++
++// ── 2. Cross-links across the whole wiki ─────────────────────────────────
++//
++// Problem: after each batch, injectCrossLinks linked the batch's pages only to their own
++// existing out-links and to pages written in the same batch (an upstream trade-off for
++// 40,000-document knowledge bases, left to lint AutoFix). Why: with one batch per few
++// reviews, a page written early never linked to pages written later, and a new page never
++// linked to older ones, so the wiki filled with pages that look unlinked. Fix: the pages of
++// the batch are linked against every page title and alias in the wiki, and every OTHER page
++// is linked to the batch's new titles. Pages outside the batch are re-read and rewritten
++// under the same per-page lock the reducers use, so a concurrent batch's edit is never
++// overwritten. Linking is text matching only (linkifyContent): no model calls.
++
++func (s *wikiIngestService) injectCrossLinksWholeWiki(
++	ctx context.Context,
++	kbID string,
++	affectedSlugs []string,
++	freshRefs []linkRef,
++	batchCtx *WikiBatchContext,
++) {
++	allPages, err := s.wikiService.ListAllPages(ctx, kbID)
++	if err != nil {
++		logger.Warnf(ctx, "wiki ingest: whole-wiki cross-links: list pages failed (%v); "+
++			"falling back to the batch-only pass", err)
++		s.injectCrossLinks(ctx, kbID, affectedSlugs, freshRefs, batchCtx)
++		return
++	}
++	allRefs := collectLinkRefs(allPages)
++
++	affected := make(map[string]bool, len(affectedSlugs))
++	for _, slug := range affectedSlugs {
++		affected[slug] = true
++	}
++
++	linkedBatch, linkedOthers := 0, 0
++
++	// (a) The batch's own pages, against every page in the wiki.
++	for _, slug := range affectedSlugs {
++		page, err := s.wikiService.GetPageBySlug(ctx, kbID, slug)
++		if err != nil || page == nil || page.PageType == types.WikiPageTypeIndex {
++			continue
++		}
++		newContent, changed := linkifyContent(page.Content, allRefs, page.Slug)
++		if !changed {
++			continue
++		}
++		page.Content = newContent
++		if err := s.wikiService.UpdateAutoLinkedContent(ctx, page); err != nil {
++			logger.Warnf(ctx, "wiki ingest: cross-link injection failed for %s: %v", page.Slug, err)
++			continue
++		}
++		linkedBatch++
++	}
++
++	// (b) Every other page, against the batch's new titles and aliases. The listed copy is
++	// only used to skip pages with nothing to link; the page is re-read under its lock.
++	if len(freshRefs) > 0 {
++		for _, listed := range allPages {
++			if affected[listed.Slug] || listed.PageType == types.WikiPageTypeIndex {
++				continue
++			}
++			if _, changed := linkifyContent(listed.Content, freshRefs, listed.Slug); !changed {
++				continue
++			}
++			slug := listed.Slug
++			ran, err := s.withSlugLock(ctx, kbID, slug, func() error {
++				page, err := s.wikiService.GetPageBySlug(ctx, kbID, slug)
++				if err != nil || page == nil || page.Status == types.WikiPageStatusArchived {
++					return nil
++				}
++				newContent, changed := linkifyContent(page.Content, freshRefs, page.Slug)
++				if !changed {
++					return nil
++				}
++				page.Content = newContent
++				if err := s.wikiService.UpdateAutoLinkedContent(ctx, page); err != nil {
++					return err
++				}
++				linkedOthers++
++				return nil
++			})
++			if err != nil {
++				logger.Warnf(ctx, "wiki ingest: cross-link injection failed for %s: %v", slug, err)
++			} else if !ran {
++				logger.Infof(ctx, "wiki ingest: %s busy, its cross-links wait for a later batch", slug)
++			}
++		}
++	}
++
++	if linkedBatch+linkedOthers > 0 {
++		logger.Infof(ctx, "wiki ingest: whole-wiki cross-links: %d batch pages, %d other pages",
++			linkedBatch, linkedOthers)
++	}
++}
+diff --git a/internal/application/service/wiki_narratrace_test.go b/internal/application/service/wiki_narratrace_test.go
+new file mode 100644
+index 0000000..543c5cb
+--- /dev/null
++++ b/internal/application/service/wiki_narratrace_test.go
+@@ -0,0 +1,39 @@
++package service
++
++import (
++	"strings"
++	"testing"
++)
++
++// NarraTrace: WEKNORA_WIKI_MAX_CONTENT_CHARS sets how much of a document the wiki reads.
++func TestWikiMaxContentFromEnv(t *testing.T) {
++	cases := []struct {
++		value string
++		want  int
++	}{
++		{"", wikiMaxContentDefault},
++		{"320000", 320000},
++		{" 120000 ", 120000},
++		{"100", wikiMaxContentDefault},  // below the floor: ignored
++		{"lots", wikiMaxContentDefault}, // not a number: ignored
++	}
++	for _, c := range cases {
++		t.Setenv(wikiMaxContentEnv, c.value)
++		if got := wikiMaxContentFromEnv(); got != c.want {
++			t.Errorf("%s=%q: got %d, want %d", wikiMaxContentEnv, c.value, got, c.want)
++		}
++	}
++}
++
++// NarraTrace: the second pass links an older page to a title written in a later batch.
++func TestFreshTitlesLinkIntoOlderPages(t *testing.T) {
++	older := "The victim was referred to the Multi-Agency Risk Assessment Conference in 2019."
++	fresh := []linkRef{{slug: "entity/marac", matchText: "Multi-Agency Risk Assessment Conference"}}
++	got, changed := linkifyContent(older, fresh, "entity/victim")
++	if !changed {
++		t.Fatalf("expected a link to be added, got %q", got)
++	}
++	if want := "[[entity/marac|Multi-Agency Risk Assessment Conference]]"; !strings.Contains(got, want) {
++		t.Fatalf("got %q, want it to contain %q", got, want)
++	}
++}

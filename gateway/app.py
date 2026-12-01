@@ -8,6 +8,7 @@ Run with `uvicorn --factory gateway.app:create_app` (gateway/Dockerfile does).
     GET  /status                your session: your job on Blythe and your waiting calls
     GET  /usage                 your calls and tokens so far
     GET  /calls                 your calls one by one (?build=... for one wiki build)
+    POST /keys                  your gateway key, for WeKnora (with your Windmill token)
     GET  /health                for Docker's health check (no key needed)
 
 The API key is your Windmill token: WM_TOKEN inside a Windmill script, or a token you make
@@ -15,6 +16,10 @@ in Windmill (Account settings > Tokens) for your own laptop. The gateway asks Wi
 the token belongs to, reads that person's own Blythe variables with the same token
 (u/<them>/blythe_*, as f/dhr/blythe.py does), and runs their calls on their own Blythe
 account, in their own llm_serve job. It only ever acts as the person whose token it holds.
+
+WeKnora uses a gateway key instead (ntk_..., keys.py): POST /keys hands a person theirs, when
+called with their own Windmill token, and keeps a copy of their Blythe variables for calls
+made with the key. The O2 pipeline does this at every build, so nobody sets WeKnora up.
 
 It is only reachable inside the project server: from Windmill scripts as
 http://llm-gateway:8000/v1, and from a laptop through an SSH tunnel to 127.0.0.1:8100
@@ -40,6 +45,8 @@ from fastapi.responses import JSONResponse
 
 from f.dhr.blythe import Blythe, BlytheError, load_account
 
+from .keys import PREFIX as KEY_PREFIX
+from .keys import Keys
 from .openai_format import RequestError, to_completion, to_prompt
 from .purposes import purpose as call_purpose
 from .sessions import MODELS, RETIRED, GatewayError, Session, Settings, describe
@@ -91,6 +98,7 @@ class Windmill:
 class Gateway:
     def __init__(self, windmill: Windmill, settings: Settings, data: Path, connect=None):
         self.windmill, self.settings, self.data = windmill, settings, data
+        self.keys = Keys(data / "keys")
         self.sessions: dict[tuple[str, str], Session] = {}  # (user, model key) -> session
         self.lock = threading.Lock()
         # One login at a time per person: their sessions (one per model) share a 2FA secret,
@@ -100,8 +108,41 @@ class Gateway:
         self.connect = connect or self._connect
 
     def _connect(self, user: str, token: str):
-        account = load_account(user, self.windmill.variables(token))
+        account = load_account(user, self.variable_reader(user, token))
         return Blythe(account, keepalive=30).connect()
+
+    def variable_reader(self, user: str, token: str):
+        """How to read the person's Blythe variables: from Windmill with their own token, or,
+        for a call made with their gateway key (from WeKnora), from the copy POST /keys keeps."""
+        if not token.startswith(KEY_PREFIX):
+            return self.windmill.variables(token)
+        stored = self.keys.variables(user)
+        if stored is None:
+            raise BlytheError(
+                f"The gateway has no copy of {user}'s Blythe set-up yet: run a wiki build"
+                " (f/dhr/O2/pipeline), whose first step stores it."
+            )
+
+        def get_variable(path: str):
+            if path not in stored:
+                raise KeyError(path)
+            return stored[path]
+
+        return get_variable
+
+    def issue_key(self, user: str, token: str) -> str:
+        """The person's gateway key, after storing a copy of their Blythe variables (read with
+        their own Windmill token). Raises BlytheError if their Blythe set-up is incomplete."""
+        read, found = self.windmill.variables(token), {}
+
+        def get_variable(path: str):
+            value = read(path)
+            found[path] = value
+            return value
+
+        load_account(user, get_variable)  # checks the set-up is complete, reading what it needs
+        self.keys.save_variables(user, {p: v for p, v in found.items() if v})
+        return self.keys.key(user)
 
     def _login(self, user: str, session: Session):
         with self.lock:
@@ -208,6 +249,20 @@ def create_app(gateway: Gateway | None = None) -> FastAPI:
         token = header[7:].strip() if header.lower().startswith("bearer ") else ""
         if not token:
             return None, None, error(401, "Send your Windmill token as the API key.", "auth")
+        if token.startswith(KEY_PREFIX):
+            user = gateway.keys.user_of(token)
+            if not user:
+                return (
+                    None,
+                    None,
+                    error(
+                        401,
+                        "That gateway key isn't valid (or the gateway's secret was renewed): run a"
+                        " wiki build, which gives your WeKnora entry a new one.",
+                        "auth",
+                    ),
+                )
+            return user, token, None
         try:
             user = gateway.windmill.user(token)
         except httpx.HTTPError as problem:
@@ -257,6 +312,25 @@ def create_app(gateway: Gateway | None = None) -> FastAPI:
             return await refreshed(user, token, key, start=False)
         session = gateway.sessions.get((user, key))
         return session.status() if session else {"user": user, "model": key, "run_id": None}
+
+    @app.post("/keys")
+    def keys(request: Request):
+        """Your gateway key, for your WeKnora model entry. Needs your own Windmill token (not a
+        gateway key): the gateway reads your Blythe variables with it and keeps a copy."""
+        user, token, problem = caller(request)
+        if problem:
+            return problem
+        if token.startswith(KEY_PREFIX):
+            return error(403, "Ask for a key with your Windmill token, not a key.", "auth")
+        try:
+            key = gateway.issue_key(user, token)
+        except BlytheError as problem:
+            return error(400, str(problem), "invalid_request_error")
+        except httpx.HTTPError as problem:
+            return error(
+                502, f"Couldn't read your Blythe set-up from Windmill: {problem}", "server"
+            )
+        return {"user": user, "key": key}
 
     @app.post("/start")
     async def start(request: Request, model: str = "default"):

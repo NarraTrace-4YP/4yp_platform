@@ -7,18 +7,19 @@ The team works in one shared WeKnora space (Rowan, 24 Nov 2026), reached with th
 API key, kept in the secret Windmill variable f/dhr/weknora_api_key. Every wiki lives there,
 so the whole team can open every build in WeKnora.
 
-The model still runs on the account of whoever starts the work: WeKnora calls the LLM
-gateway with that person's Windmill token as the API key, and the gateway logs in to Blythe
-as them. Each person has ONE entry, "Qwen (<username>)" (29 Nov 2026; before that the
-pipeline copied a new entry for every model chosen). WeKnora.model_entry() points it at the
-model a build chooses: model name = the gateway's key for it (e.g. qwen-27b-bf16-graphs), the
-model's context window and concurrency. Nobody adds it by hand: if a person has none, it is
-made with, as API key, a Windmill token made for them for this (valid TOKEN_DAYS days,
-renewed by the pipeline a month before it ends; they see it in Windmill: Account settings >
-Tokens). One they made themselves keeps their own token. So a build by markcoding05 on
-qwen-27b-bf16-graphs uses "Qwen (markcoding05)", switched to qwen-27b-bf16-graphs, which runs on
-markcoding05's Blythe account, never on someone else's. Because the entry is shared by a
-person's builds, a build on another model waits until their running ones have finished.
+The model still runs on the account of whoever starts the work. Each person has ONE entry,
+"Qwen (<username>)" (29 Nov 2026), and nobody makes or edits it: WeKnora.model_entry(),
+called at every build, makes it if missing and points it at the model the build chose
+(model name = the gateway's key for it, e.g. qwen-27b-bf16-graphs, with its context window
+and concurrency). Its API key is the person's gateway key (ntk_..., f/dhr/llm.py
+gateway_key, gateway/keys.py), set again at every build, so the gateway knows whose calls
+they are and runs them on that person's Blythe account, never on someone else's.
+
+Fix (1 Dec 2026, Rowan: WeKnora should need no set-up): the API key used to be a Windmill
+token made for each person for a year. A Windmill job can't make one (403), so a newcomer had
+to add their entry by hand, and the token could do anything that person can do in Windmill.
+A gateway key does nothing but call the gateway, and any build can get one. Entries that
+still hold an old Windmill token are switched to the key at their owner's next build.
 
 A personal key in u/<you>/weknora_api_key (an API key from your own space) is still used if
 the shared one is missing; then any chat model named after the gateway model's key will do.
@@ -32,51 +33,23 @@ the shared one is missing; then any chat model named after the gateway model's k
 from __future__ import annotations
 
 import os
-import re
 import time
-from datetime import date, timedelta
 
 BASE_URL = "http://weknora-app:8080/api/v1"
 KEY_VARIABLE = "weknora_api_key"
 SHARED_KEY_PATH = f"f/dhr/{KEY_VARIABLE}"
 TIMEOUT_SECONDS = 120
 GATEWAY_URL = "http://llm-gateway:8000/v1"  # what WeKnora calls the models through
-TOKEN_DAYS = 365  # how long the Windmill token in a made entry lasts
-RENEW_DAYS = 30  # renew it when this close to its end
-VALID_UNTIL = re.compile(r"valid until (\d{4}-\d{2}-\d{2})")
 # Sent by WeKnora with every call made through a person's entry while one of their builds
 # runs, so the LLM gateway can record which build each call was for (29 Nov 2026).
 BUILD_HEADER = "X-NarraTrace-Build"
 
 
-def make_gateway_token() -> tuple[str, date]:
-    """A new Windmill token for the person running the script, for their WeKnora model
-    entries (the gateway knows them, and reaches their Blythe variables, by it).
+def gateway_key() -> str:
+    """The runner's gateway key, the API key of their WeKnora entry (f/dhr/llm.py)."""
+    from .llm import gateway_key as ask_gateway
 
-    wmill 1.875 has no module-level create_token (26 Nov 2026): it is the client's, and
-    older clients lack it, so Windmill's API (POST /users/tokens/create) is the fallback."""
-    from datetime import datetime, timezone
-
-    import wmill
-
-    until = date.today() + timedelta(days=TOKEN_DAYS)
-    client = wmill.Windmill()
-    make = getattr(client, "create_token", None)
-    if make is not None:
-        return make(duration=timedelta(days=TOKEN_DAYS)), until
-    expires = datetime.now(timezone.utc) + timedelta(days=TOKEN_DAYS)
-    reply = client.post(
-        "/users/tokens/create",
-        json={"label": "NarraTrace WeKnora model entries", "expiration": expires.isoformat()},
-    )
-    return reply.text.strip().strip('"'), until
-
-
-def _token_note(until: date) -> str:
-    return (
-        f" Its API key is a Windmill token made for you, valid until {until.isoformat()}"
-        " (Windmill: Account settings > Tokens); the pipeline renews it."
-    )
+    return ask_gateway()
 
 
 class WeKnoraError(RuntimeError):
@@ -209,11 +182,8 @@ class WeKnora:
                 raise WeKnoraError(
                     f"The team's WeKnora space has no model entry of yours: a chat model with"
                     f" display name {label!r} and model name {name!r} (chat models there:"
-                    f" {seen}). Add it in the team space: Settings > Models > Add Model, chat,"
-                    " source API, provider Custom (OpenAI-compatible), base URL"
-                    " http://llm-gateway:8000/v1, your own Windmill token as the API key, model"
-                    f" name {name}, display name {label}. Your entry is what makes the work run"
-                    " on your own Blythe account."
+                    f" {seen}). Run the O2 pipeline (f/dhr/O2/pipeline): its first step makes"
+                    " it. Nothing needs adding in WeKnora by hand."
                 )
             return found[0]
         found = [m for m in chat if name in (m.get("name"), m.get("display_name"))]
@@ -228,8 +198,8 @@ class WeKnora:
                 f"WeKnora has no chat model named {name!r} in the space your API key belongs to"
                 f" (models there: {seen}). Add it in that space's model settings as a chat model"
                 " (docs/weknora.md: provider Custom (OpenAI-compatible), base URL"
-                " http://llm-gateway:8000/v1, your Windmill token as the API key), or make the"
-                " API key in the space that already has it."
+                " http://llm-gateway:8000/v1, your gateway key from f/dhr/llm.py gateway_key as"
+                " the API key), or make the API key in the space that already has it."
             )
         return found[0]
 
@@ -237,7 +207,7 @@ class WeKnora:
         self,
         model: dict,
         user: str | None = None,
-        new_token=None,
+        new_key=None,
         in_use=None,
         build: str | None = None,
     ) -> dict:
@@ -267,10 +237,12 @@ class WeKnora:
         (wiki_store.entry_lock) around this and the new build's row, so two builds can't
         start at once.
 
-        A token this made that is near its end is renewed. new_token() -> (token, valid
-        until); by default a Windmill token for the runner (make_gateway_token)."""
+        The entry's API key is set to the runner's gateway key every time (1 Dec 2026), which
+        also switches an entry still holding an old Windmill token. new_key() -> the key; by
+        default the runner's own (gateway_key). It fails if their Blythe set-up is
+        incomplete, which the build would need anyway."""
         user = user or runner() or "?"
-        new_token = new_token or make_gateway_token
+        new_key = new_key or gateway_key
         label = model_label(user)
         chat = [m for m in self.models() if m.get("type") == "KnowledgeQA"]
         if not self.shared:  # someone's own space: any chat model with that name will do
@@ -313,26 +285,10 @@ class WeKnora:
             ) != (model["id"], label, model["context_window"], model["concurrency"], headers):
                 changed = headers != (params.get("custom_headers") or {})
                 entry = self._fit_entry(entry, model, label, headers=headers if changed else None)
-            until = VALID_UNTIL.search(entry.get("description") or "")
-            if until and date.fromisoformat(until.group(1)) - date.today() < timedelta(
-                days=RENEW_DAYS
-            ):
-                token, new_until = new_token()
-                self.request("PUT", f"/models/{entry['id']}/credentials", json={"api_key": token})
-                entry = self._fit_entry(
-                    entry, model, label, self._describe(model) + _token_note(new_until)
-                )
+            key = self._key(new_key)
+            self.request("PUT", f"/models/{entry['id']}/credentials", json={"api_key": key})
             return entry
-        try:
-            token, until = new_token()
-        except Exception as error:  # noqa: BLE001 - say what to do instead
-            raise WeKnoraError(
-                f"Couldn't make a Windmill token for your WeKnora model entry ({error})."
-                " Instead add one entry yourself in the team space: Settings > Models > Add"
-                f" Model, chat, provider Custom (OpenAI-compatible), base URL {GATEWAY_URL},"
-                " your own Windmill token as the API key, model name default, display name"
-                f" {model_label(user)!r}. The pipeline points it at each build's model."
-            ) from error
+        key = self._key(new_key)
         made = self.request(
             "POST",
             "/models",
@@ -342,10 +298,10 @@ class WeKnora:
                 "display_name": label,
                 "type": "KnowledgeQA",
                 "source": "remote",
-                "description": self._describe(model) + _token_note(until),
+                "description": self._describe(model),
                 "parameters": {
                     "base_url": GATEWAY_URL,
-                    "api_key": token,
+                    "api_key": key,
                     "provider": "generic",  # WeKnora's "Custom (OpenAI-compatible)"
                     "context_window": model["context_window"],
                     "max_concurrency": model["concurrency"],
@@ -356,10 +312,20 @@ class WeKnora:
         return _data(made)
 
     @staticmethod
+    def _key(new_key) -> str:
+        try:
+            return new_key()
+        except Exception as error:  # noqa: BLE001 - say what it means
+            raise WeKnoraError(
+                f"Couldn't get your gateway key for your WeKnora model entry ({error}). Check"
+                " your Blythe set-up with f/dhr/tools/blythe_check."
+            ) from error
+
+    @staticmethod
     def _describe(model: dict) -> str:
         return (
             f"{model['model']} through the NarraTrace LLM gateway, on your own Blythe account."
-            " Made by f/dhr/O2/check_setup."
+            " Made and kept up to date by the O2 pipeline: nothing to change here."
         )
 
     def release_entry(self, entry_id: str | None, build: str) -> bool:
@@ -400,10 +366,10 @@ class WeKnora:
         headers: dict | None = None,
     ) -> dict:
         """Points `entry` at the gateway model: its model name, display name `label`,
-        context window and background concurrency. Its API key (the person's token) is kept:
-        WeKnora never changes a stored key through this call. Unless a description is given,
-        it is rewritten to name the model (keeping the token's end date). headers, if given,
-        become its custom headers (else they are kept)."""
+        context window and background concurrency. Its API key is kept: WeKnora never changes
+        a stored key through this call (model_entry sets it separately). Unless a description
+        is given, it is rewritten to name the model. headers, if given, become its custom
+        headers (else they are kept)."""
         params = dict(entry.get("parameters") or {})
         if headers is not None:
             params["custom_headers"] = headers
@@ -411,11 +377,8 @@ class WeKnora:
         params["max_concurrency"] = model["concurrency"]
         if isinstance(params.get("spec"), dict) and params["spec"].get("context_window"):
             params["spec"] = {**params["spec"], "context_window": model["context_window"]}
-        if description is None:  # name the chosen model, keeping the token's end date
-            until = VALID_UNTIL.search(entry.get("description") or "")
-            description = self._describe(model) + (
-                _token_note(date.fromisoformat(until.group(1))) if until else ""
-            )
+        if description is None:  # name the chosen model
+            description = self._describe(model)
         body = {
             "name": model["id"],
             "display_name": label,

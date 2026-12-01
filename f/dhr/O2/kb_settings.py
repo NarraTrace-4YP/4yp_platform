@@ -10,10 +10,10 @@ What can change (flow inputs, all optional; the defaults are WeKnora's own unles
 
 Each review is uploaded whole, as one file. Splitting reviews into parts (part_chars, 25 Nov
 2026) was taken out again the same day (Rowan: not a good idea; see f/dhr/O2/reviews.py).
-WeKnora v0.9.0's wiki builder reads only the first 32,768 characters of each file
-(maxContentForWiki, internal/application/service/wiki_ingest.go) and drops the rest, so for
-most DHRs the wiki is built from the opening part of the review; check_setup says how many
-reviews that affects.
+WeKnora's wiki builder reads only the first part of each file and drops the rest. Tencent's
+v0.9.0 fixes that at 32,768 characters (maxContentForWiki), which cut most DHRs short; since
+1 Dec 2026 our own WeKnora image (server/weknora-app) reads WEKNORA_WIKI_MAX_CONTENT_CHARS,
+300,000 in compose.yaml. check_setup says how many reviews are still longer than that.
 
 Chunking (chunk_strategy, chunk_size, chunk_overlap, chunk_separators). WeKnora splits every
 file into chunks. The wiki's extraction step reads a file's chunks joined back together, so
@@ -52,8 +52,10 @@ from __future__ import annotations
 from .graph import INSTRUCTIONS as GRAPH_INSTRUCTIONS
 from .graph import extract_config
 
-# WeKnora's wiki builder reads this many characters of each file and drops the rest.
-WEKNORA_WIKI_READ_LIMIT = 32_768
+# WeKnora's wiki builder reads this many characters of each file and drops the rest: the
+# server's WEKNORA_WIKI_MAX_CONTENT_CHARS (compose.yaml). Keep the two the same.
+# Fix (1 Dec 2026): was 32,768, Tencent's fixed limit, before our patched WeKnora image.
+WEKNORA_WIKI_READ_LIMIT = 300_000
 
 STRATEGIES = ("auto", "heading", "heuristic", "recursive", "legacy")
 CHUNK_SIZE_RANGE = (100, 10_000)  # WeKnora's own limits
