@@ -365,10 +365,17 @@ services:
       weknora-neo4j:
         condition: service_healthy
 
-  # The graph database for WeKnora's knowledge graph: the entities and relationships an LLM
-  # pulls out of each chunk of a review (not the wiki's page-link graph, which lives in
-  # WeKnora's Postgres). Only weknora-app reaches it, on the Docker network; no port is
-  # opened on the server. WeKnora's queries need the APOC plugin, which the image includes.
+  # The project's graph database. WeKnora keeps its knowledge graph here: the entities and
+  # relationships an LLM pulls out of each chunk of a review, labelled ENTITY<id> (not the
+  # wiki's page-link graph, which lives in WeKnora's Postgres). WeKnora's queries need the
+  # APOC plugin, which the image includes.
+  # Rowan, 1 Dec 2026: one Neo4j for both WeKnora and analysis. Each finished build's
+  # knowledge graph and wiki graph are also copied in, as Build, Review, Entity and Page
+  # nodes (f/dhr/O2/neo4j_copy.py, f/dhr/O2/to_neo4j), for the team to explore in Neo4j
+  # Browser at neo4j.<DOMAIN> (docs/analysis-graph.md). Caddy passes both the Browser page
+  # and its database connection through HTTPS, so still no port is opened on the server.
+  # Community edition: one login (neo4j, WEKNORA_GRAPH_PASSWORD), which can change WeKnora's
+  # nodes too, so leave the ENTITY... labels alone.
   weknora-neo4j:
     image: neo4j:2025.10.1
     restart: unless-stopped
@@ -383,6 +390,10 @@ services:
       NEO4J_server_memory_heap_initial__size: 512m
       NEO4J_server_memory_heap_max__size: 1536m
       NEO4J_server_memory_pagecache_size: 256m
+      # Neo4j Browser connects back to the address it was opened at (Caddy passes the
+      # connection on). WeKnora's and Windmill's bolt://weknora-neo4j:7687 ignore these.
+      NEO4J_server_default__advertised__address: neo4j.${DOMAIN}
+      NEO4J_server_bolt_advertised__address: neo4j.${DOMAIN}:${HTTPS_HOST_PORT:-443}
     volumes:
       - weknora-neo4j-data:/data
     mem_limit: 2560m
