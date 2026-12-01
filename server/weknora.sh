@@ -48,9 +48,12 @@ wk_env() {
 	[[ -f "$WK_ENV_FILE" ]] || wk_die "No .env file in $WK_REPO_DIR. Run server/setup.sh first."
 	local name bytes
 	# name and the number of random bytes. WeKnora needs the AES key to be exactly
-	# 32 characters, which is 16 bytes written as hex.
+	# 32 characters, which is 16 bytes written as hex. NEO4J_TEAM_PASSWORD is the team's
+	# shared Neo4j Browser login (team.sh ensure_graph_login), so WeKnora's own neo4j
+	# password stays with the admins.
 	for name in WEKNORA_DB_PASSWORD:24 WEKNORA_REDIS_PASSWORD:24 WEKNORA_JWT_SECRET:32 \
-		WEKNORA_AES_KEY:16 WEKNORA_SIGNING_KEY:32 WEKNORA_GRAPH_PASSWORD:24; do
+		WEKNORA_AES_KEY:16 WEKNORA_SIGNING_KEY:32 WEKNORA_GRAPH_PASSWORD:24 \
+		NEO4J_TEAM_PASSWORD:12; do
 		bytes=${name#*:}
 		name=${name%%:*}
 		if [[ -z "$(wk_env_value "$name")" ]]; then

@@ -78,6 +78,19 @@
 # page comes from Neo4j's web port; its database connection is a websocket to the same
 # address, which goes to the bolt port. Neo4j's own login protects both.
 {$PUBLIC_SCHEME}://neo4j.{$DOMAIN} {
+	# Someone opening the bare address gets Neo4j Browser with the connection already
+	# filled in (encrypted, the team login), so they only type the password, once. Drivers
+	# and the Browser itself ask / for JSON, so only web pages are redirected.
+	@page {
+		path /
+		header Accept *text/html*
+	}
+	# Encrypted (neo4j+s) over HTTPS, plain neo4j for local development over http.
+	map {scheme} {neo4j_scheme} {neo4j_port} {
+		https neo4j%2Bs 443
+		default neo4j 80
+	}
+	redir @page /browser/?connectURL={neo4j_scheme}%3A%2F%2Fteam%40{host}%3A{neo4j_port}
 	@bolt {
 		header Connection *Upgrade*
 		header Upgrade websocket

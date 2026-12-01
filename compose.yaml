@@ -374,8 +374,10 @@ services:
   # nodes (f/dhr/O2/neo4j_copy.py, f/dhr/O2/to_neo4j), for the team to explore in Neo4j
   # Browser at neo4j.<DOMAIN> (docs/analysis-graph.md). Caddy passes both the Browser page
   # and its database connection through HTTPS, so still no port is opened on the server.
-  # Community edition: one login (neo4j, WEKNORA_GRAPH_PASSWORD), which can change WeKnora's
-  # nodes too, so leave the ENTITY... labels alone.
+  # Logins: neo4j (WEKNORA_GRAPH_PASSWORD) for WeKnora, Windmill and admins, and team
+  # (NEO4J_TEAM_PASSWORD), the shared Browser login server/team.sh makes and hands out.
+  # Community edition has no roles, so both can change anything, WeKnora's nodes included:
+  # leave the ENTITY... labels alone.
   weknora-neo4j:
     image: neo4j:2025.10.1
     restart: unless-stopped
@@ -394,6 +396,11 @@ services:
       # connection on). WeKnora's and Windmill's bolt://weknora-neo4j:7687 ignore these.
       NEO4J_server_default__advertised__address: neo4j.${DOMAIN}
       NEO4J_server_bolt_advertised__address: neo4j.${DOMAIN}:${HTTPS_HOST_PORT:-443}
+      # Neo4j Browser remembers the login in each person's web browser and reconnects by
+      # itself on every later visit (Rowan, 1 Dec 2026). These are Neo4j's defaults, set
+      # here so they stay that way. The first visit asks once for the team login.
+      NEO4J_browser_retain__connection__credentials: "true"
+      NEO4J_browser_credential__timeout: "0"
     volumes:
       - weknora-neo4j-data:/data
     mem_limit: 2560m
