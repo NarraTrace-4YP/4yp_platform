@@ -31,36 +31,27 @@ class GatewayError(RuntimeError):
     """Blythe or the job failed; becomes an HTTP 502."""
 
 
-# The models the gateway can run, by key (Rowan, 26 Nov 2026: chosen per wiki build, and no
-# model name fixed in WeKnora). A call names one by its key ("qwen-27b-bf16"), by its
+# The model the gateway runs, by key (Rowan, 26 Nov 2026: chosen per wiki build, and no
+# model name fixed in WeKnora). A call names it by its key ("qwen-27b-bf16-graphs"), by its
 # Hugging Face name, or as "default" (Settings.default_model). Each person gets one llm_serve
-# job per model they use, started when first needed, so two builds on different models run
-# side by side. To add a model: add an entry here (and to the O2 flow's "model" choices) and
-# download it on Blythe (slurm/jobs/setup_env.sbatch <model>); f/dhr/O2/check_setup then
-# makes each person's WeKnora entry for it.
+# job per model they use, started when first needed. To add a model: add an entry here (and
+# to the O2 flow's "model" choices) and download it on Blythe (slurm/jobs/setup_env.sbatch
+# <model>); f/dhr/O2/check_setup then switches each person's WeKnora entry to it.
 #
 # label and context_window go into WeKnora's model entry; concurrency is its background
 # concurrency limit (as many calls as the job works on at once).
+#
+# Fix note (1 Dec 2026). Problem: the gateway offered three models, and two of them
+# (qwen-27b-bf16 without CUDA graphs, qwen-27b-fp8) gave significantly worse results than
+# qwen-27b-bf16-graphs, which now runs reliably on Blythe. Why it matters: a build could
+# still pick a worse model, and the default was one of them. Solution: only
+# qwen-27b-bf16-graphs is left, and it is the default. Names of the removed models are kept
+# in RETIRED and lead to it, so wikis built on them (their WeKnora entries, wiki.instances.model)
+# and an old GATEWAY_DEFAULT_MODEL in .env still work.
 MODELS = {
-    # Full precision, split over two L40s, with the settings of test job 1389794 (25 Nov, the
-    # first two-GPU run that loaded and answered): no CUDA graphs, NCCL for every all-reduce.
-    # The two cards hold about 275,000 tokens between all prompts in flight.
-    "qwen-27b-bf16": {
-        "label": "Qwen3.8 27B BF16",
-        "model": "Qwen/Qwen3.8-27B",
-        "max_model_len": 131072,
-        "max_num_seqs": 64,
-        "gpu_memory_utilization": 0.85,
-        "gpus": 2,
-        "mem_gb": 120,
-        "engine": {
-            "tensor_parallel_size": 2,
-            "enforce_eager": True,
-            "disable_custom_all_reduce": True,
-        },
-    },
-    # The same with CUDA graphs and torch.compile (no enforce_eager): faster per token, a few
-    # more minutes to start (compiled again in every job); untested on Blythe (26 Nov).
+    # Full precision, split over two L40s, with CUDA graphs and torch.compile (no
+    # enforce_eager; compiled again in every job, so a few more minutes to start). NCCL for
+    # every all-reduce. The two cards hold about 275,000 tokens between all prompts in flight.
     "qwen-27b-bf16-graphs": {
         "label": "Qwen3.8 27B BF16 graphs",
         "model": "Qwen/Qwen3.8-27B",
@@ -71,17 +62,12 @@ MODELS = {
         "mem_gb": 120,
         "engine": {"tensor_parallel_size": 2, "disable_custom_all_reduce": True},
     },
-    # 8-bit, on one L40 (the gateway's model until 26 Nov).
-    "qwen-27b-fp8": {
-        "label": "Qwen3.8 27B FP8",
-        "model": "Qwen/Qwen3.8-27B-FP8",
-        "max_model_len": 32768,
-        "max_num_seqs": 128,
-        "gpu_memory_utilization": 0.9,
-        "gpus": None,  # the job file's one L40 and its memory
-        "mem_gb": None,
-        "engine": {},
-    },
+}
+# Models the gateway no longer runs (1 Dec 2026), and the one a call naming them now gets.
+RETIRED = {
+    "qwen-27b-bf16": "qwen-27b-bf16-graphs",  # the same without CUDA graphs (enforce_eager)
+    "qwen-27b-fp8": "qwen-27b-bf16-graphs",  # 8-bit on one L40, 32,768-token window
+    "Qwen/Qwen3.8-27B-FP8": "qwen-27b-bf16-graphs",  # its Hugging Face name (builds before 26 Nov)
 }
 DEFAULT_NAMES = (None, "", "default")
 
@@ -103,7 +89,7 @@ def describe(key: str) -> dict:
 
 @dataclasses.dataclass
 class Settings:
-    default_model: str = "qwen-27b-bf16"  # the model calls naming no model (or "default") get
+    default_model: str = "qwen-27b-bf16-graphs"  # what calls naming no model (or "default") get
     idle_minutes: int = 30  # the job stops after this long with nothing to do
     hours: int = 8  # the job's SLURM time limit
     job_poll_seconds: float = 0.5  # how often the job looks in its inbox
@@ -117,6 +103,9 @@ class Settings:
     max_errors: int = 3  # Blythe errors in a row before waiting calls are failed
 
     def __post_init__(self):
+        # An .env still naming a removed model (e.g. GATEWAY_DEFAULT_MODEL=qwen-27b-bf16) gets
+        # its replacement, rather than the gateway refusing to start.
+        self.default_model = RETIRED.get(self.default_model, self.default_model)
         if self.default_model not in MODELS:
             raise ValueError(
                 f"GATEWAY_DEFAULT_MODEL must be one of {sorted(MODELS)}, not {self.default_model!r}"
@@ -130,6 +119,8 @@ class Settings:
             return self.default_model
         if name in MODELS:
             return name
+        if name in RETIRED:
+            return RETIRED[name]
         matching = [k for k, m in MODELS.items() if m["model"] == name]
         if self.default_model in matching:
             return self.default_model

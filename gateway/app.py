@@ -42,7 +42,7 @@ from f.dhr.blythe import Blythe, BlytheError, load_account
 
 from .openai_format import RequestError, to_completion, to_prompt
 from .purposes import purpose as call_purpose
-from .sessions import MODELS, GatewayError, Session, Settings, describe
+from .sessions import MODELS, RETIRED, GatewayError, Session, Settings, describe
 
 
 def error(status: int, message: str, kind: str, code: str | None = None) -> JSONResponse:
@@ -185,7 +185,7 @@ def settings_from_env() -> Settings:
     given = {}
     for field in dataclasses.fields(Settings):
         value = os.environ.get(f"GATEWAY_{field.name.upper()}")
-        if value is not None:  # e.g. GATEWAY_IDLE_MINUTES=45, GATEWAY_DEFAULT_MODEL=qwen-27b-fp8
+        if value is not None:  # e.g. GATEWAY_IDLE_MINUTES=45, GATEWAY_DEFAULT_MODEL=<a key>
             given[field.name] = type(field.default)(value)
     return Settings(**given)
 
@@ -239,6 +239,9 @@ def create_app(gateway: Gateway | None = None) -> FastAPI:
             "object": "list",
             "default": gateway.settings.default_model,
             "data": [describe(key) for key in MODELS],
+            # Names of models no longer run (1 Dec 2026) -> the key a call naming them gets,
+            # so f/dhr/llm.py can resolve an old build's model the way the gateway does.
+            "retired": dict(RETIRED),
         }
 
     @app.get("/status")

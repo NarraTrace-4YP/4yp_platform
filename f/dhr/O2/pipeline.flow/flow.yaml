@@ -275,17 +275,14 @@ schema:
     model:
       type: string
       description: "Which model builds the wiki (the LLM gateway's catalogue: MODELS
-        in gateway/sessions.py). default: the gateway's default (qwen-27b-bf16:
-        full precision on two GPUs). qwen-27b-bf16-graphs: the same with CUDA
-        graphs (faster, untested). qwen-27b-fp8: 8-bit on one GPU (queues
-        sooner). Your WeKnora entry for it is made if you have none. Each model
-        you use gets its own job on Blythe."
+        in gateway/sessions.py). Since 1 Dec 2026 there is one:
+        qwen-27b-bf16-graphs, full precision on two GPUs with CUDA graphs, which
+        is also the default (the others were removed for giving worse wikis).
+        Your WeKnora entry is made if you have none."
       default: default
       enum:
         - default
-        - qwen-27b-bf16
         - qwen-27b-bf16-graphs
-        - qwen-27b-fp8
     name:
       type: string
       description: "A name for this wiki (shown in WeKnora and the O2 app). Empty:

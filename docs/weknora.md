@@ -37,7 +37,7 @@ their builds. There is nothing to add by hand: if you have none, the O2 pipeline
 token made for you for this (valid a year; the pipeline renews it a month before it ends;
 you can see or delete it in Windmill under Account settings → Tokens). Each build then
 switches it to the model chosen (the pipeline's `model` input; the gateway's list:
-`gateway/README.md`, "Models"): model name = the gateway's key (e.g. `qwen-27b-bf16`), the
+`gateway/README.md`, "Models"): model name = the gateway's key (e.g. `qwen-27b-bf16-graphs`), the
 model's context window and background concurrency. Nothing is ever copied.
 
 You run **one wiki build at a time**. Your builds share that one entry, and each build

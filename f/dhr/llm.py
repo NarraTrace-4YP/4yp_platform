@@ -26,9 +26,10 @@ from __future__ import annotations
 
 import os
 
-# The model a call names when it doesn't choose one: the gateway's default (since 26 Nov 2026,
-# qwen-27b-bf16). Choose another by its key, e.g. model="qwen-27b-fp8"; models() lists them
-# (the catalogue is MODELS in gateway/sessions.py, the only place model names are written).
+# The model a call names when it doesn't choose one: the gateway's default (since 1 Dec 2026
+# its only model, qwen-27b-bf16-graphs); models() lists what it serves (the catalogue is
+# MODELS in gateway/sessions.py, the only place model names are written). Names of models it
+# no longer runs (qwen-27b-bf16, qwen-27b-fp8) lead to their replacement, so older builds work.
 MODEL = "default"
 GATEWAY_URL = "http://llm-gateway:8000/v1"  # inside the project server's Docker network
 TIMEOUT_SECONDS = 3600
@@ -78,6 +79,12 @@ def model_info(model: str = MODEL) -> dict:
         return choices[listed["default"]]
     if model in choices:
         return choices[model]
+    # Fix note (1 Dec 2026). Problem: the gateway dropped its worse models, but wikis built on
+    # them still name them. Why: check_wiki, delete_wiki and the folder repair look up the
+    # build's own model, and would fail. Solution: follow the gateway's "retired" map.
+    retired = listed.get("retired", {}).get(model)
+    if retired in choices:
+        return choices[retired]
     by_name = [m for m in listed["data"] if m["model"] == model]
     if by_name:
         default = choices[listed["default"]]

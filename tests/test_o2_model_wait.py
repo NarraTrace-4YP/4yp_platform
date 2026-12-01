@@ -47,32 +47,38 @@ def test_an_ended_job_is_replaced_and_a_failed_one_stops_the_flow(monkeypatch):
         "gateway_start",
         lambda model: started.append(model) or {"run_id": "gw-2", "job_state": "submitted"},
     )
-    assert w.main("qwen-27b-fp8")["run_id"] == "gw-2" and started == ["qwen-27b-fp8"]
+    assert w.main("qwen-27b-bf16-graphs")["run_id"] == "gw-2"
+    assert started == ["qwen-27b-bf16-graphs"]
 
     failed = {"run_id": None, "last_failure": "the 2 GPUs on sea004 couldn't talk to each other"}
     monkeypatch.setattr(w, "gateway_refresh", lambda model: failed)
     with pytest.raises(RuntimeError, match="couldn't talk"):
         w.main()
-    assert started == ["qwen-27b-fp8"]  # not submitted again
+    assert started == ["qwen-27b-bf16-graphs"]  # not submitted again
 
 
 def test_a_model_is_found_by_key_hugging_face_name_or_default(monkeypatch):
     from f.dhr import llm
 
     listed = {
-        "default": "qwen-27b-bf16",
-        "data": [
-            {"id": "qwen-27b-bf16", "model": "Qwen/Qwen3.8-27B"},
-            {"id": "qwen-27b-bf16-graphs", "model": "Qwen/Qwen3.8-27B"},
-            {"id": "qwen-27b-fp8", "model": "Qwen/Qwen3.8-27B-FP8"},
-        ],
+        "default": "qwen-27b-bf16-graphs",
+        "data": [{"id": "qwen-27b-bf16-graphs", "model": "Qwen/Qwen3.8-27B"}],
+        "retired": {
+            "qwen-27b-bf16": "qwen-27b-bf16-graphs",
+            "qwen-27b-fp8": "qwen-27b-bf16-graphs",
+            "Qwen/Qwen3.8-27B-FP8": "qwen-27b-bf16-graphs",
+        },
     }
     monkeypatch.setattr(llm, "models", lambda: listed)
-    assert llm.model_info()["id"] == llm.model_info("default")["id"] == "qwen-27b-bf16"
-    assert llm.model_info("qwen-27b-fp8")["model"] == "Qwen/Qwen3.8-27B-FP8"
-    assert llm.model_info("Qwen/Qwen3.8-27B-FP8")["id"] == "qwen-27b-fp8"  # builds before 26 Nov
-    assert llm.model_info("Qwen/Qwen3.8-27B")["id"] == "qwen-27b-bf16"
-    with pytest.raises(ValueError, match="qwen-27b-fp8"):
+    assert llm.model_info()["id"] == llm.model_info("default")["id"] == "qwen-27b-bf16-graphs"
+    assert llm.model_info("Qwen/Qwen3.8-27B")["id"] == "qwen-27b-bf16-graphs"
+    # Builds on a removed model (1 Dec 2026) still find the one that replaced it.
+    for old in ("qwen-27b-bf16", "qwen-27b-fp8", "Qwen/Qwen3.8-27B-FP8"):
+        assert llm.model_info(old)["id"] == "qwen-27b-bf16-graphs"
+    with pytest.raises(ValueError, match="qwen-27b-bf16-graphs"):
         llm.model_info("llama")
-    assert llm.served_model("qwen-27b-fp8") == "Qwen/Qwen3.8-27B-FP8"
+    assert llm.served_model("qwen-27b-fp8") == "Qwen/Qwen3.8-27B"
+    # A gateway from before 1 Dec (no "retired" list) still answers the names it serves.
+    del listed["retired"]
+    assert llm.model_info("default")["id"] == "qwen-27b-bf16-graphs"
     assert llm.served_model("llama") == "llama"

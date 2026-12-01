@@ -11,12 +11,12 @@ The model still runs on the account of whoever starts the work: WeKnora calls th
 gateway with that person's Windmill token as the API key, and the gateway logs in to Blythe
 as them. Each person has ONE entry, "Qwen (<username>)" (29 Nov 2026; before that the
 pipeline copied a new entry for every model chosen). WeKnora.model_entry() points it at the
-model a build chooses: model name = the gateway's key for it (e.g. qwen-27b-bf16), the
+model a build chooses: model name = the gateway's key for it (e.g. qwen-27b-bf16-graphs), the
 model's context window and concurrency. Nobody adds it by hand: if a person has none, it is
 made with, as API key, a Windmill token made for them for this (valid TOKEN_DAYS days,
 renewed by the pipeline a month before it ends; they see it in Windmill: Account settings >
 Tokens). One they made themselves keeps their own token. So a build by markcoding05 on
-qwen-27b-bf16 uses "Qwen (markcoding05)", switched to qwen-27b-bf16, which runs on
+qwen-27b-bf16-graphs uses "Qwen (markcoding05)", switched to qwen-27b-bf16-graphs, which runs on
 markcoding05's Blythe account, never on someone else's. Because the entry is shared by a
 person's builds, a build on another model waits until their running ones have finished.
 

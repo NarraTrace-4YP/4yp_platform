@@ -99,29 +99,32 @@ tunnels). It is never put on the public website. After merging a change, update 
 server with `sudo /opt/dhr/server/update.sh`, which rebuilds the image.
 
 Settings can be changed with environment variables on the service, e.g.
-`GATEWAY_IDLE_MINUTES=45` or `GATEWAY_DEFAULT_MODEL=qwen-27b-fp8` (every field of `Settings`
+`GATEWAY_IDLE_MINUTES=45` or `GATEWAY_DEFAULT_MODEL=qwen-27b-bf16-graphs` (every field of `Settings`
 in `sessions.py`, as `GATEWAY_<NAME>`).
 
 ## Models
 
-The gateway serves several models, listed once, in `MODELS` in `sessions.py`, by key. A call
-chooses one with OpenAI's `model` field: its key, its Hugging Face name, or `default`
-(`GATEWAY_DEFAULT_MODEL`, set in `.env`; `qwen-27b-bf16` unless changed). `GET /v1/models`
-lists them with what a WeKnora entry needs (label, context window, concurrency). Each person
-gets one Blythe job per model they use, so two builds on different models run side by side.
+The gateway's models are listed once, in `MODELS` in `sessions.py`, by key. Since 1 Dec 2026
+there is one; the others gave significantly worse wikis and were removed (Rowan). A call
+chooses a model with OpenAI's `model` field: its key, its Hugging Face name, or `default`
+(`GATEWAY_DEFAULT_MODEL`, set in `.env`; `qwen-27b-bf16-graphs` unless changed). `GET
+/v1/models` lists them with what a WeKnora entry needs (label, context window, concurrency).
 
 | Key | Model | GPUs | Prompt limit | At once |
 | --- | --- | --- | --- | --- |
-| `qwen-27b-bf16` (default) | Qwen/Qwen3.8-27B, full precision | 2 | 131,072 | 64 |
-| `qwen-27b-bf16-graphs` | the same, with CUDA graphs (untested) | 2 | 131,072 | 64 |
-| `qwen-27b-fp8` | Qwen/Qwen3.8-27B-FP8, 8-bit | 1 | 32,768 | 128 |
+| `qwen-27b-bf16-graphs` (default) | Qwen/Qwen3.8-27B, full precision, CUDA graphs | 2 | 131,072 | 64 |
 
-The two-GPU models use the settings of the first two-GPU test job that worked (1389794,
-25 Nov 2026): NCCL for every all-reduce, no direct GPU-to-GPU copies (the job file sets that),
-and a 20-second check that the GPUs can talk before the model loads. `qwen-27b-bf16` also
-skips CUDA graphs (`enforce_eager`); `qwen-27b-bf16-graphs` doesn't, so it is faster per token
-but takes a few more minutes to start (compiled again in every job). Loading takes about 5
-minutes once a job has its GPUs; two GPUs may queue longer than one.
+It uses the settings of the first two-GPU test job that worked (1389794, 25 Nov 2026): NCCL
+for every all-reduce, no direct GPU-to-GPU copies (the job file sets that), and a 20-second
+check that the GPUs can talk before the model loads. It keeps CUDA graphs (no
+`enforce_eager`), so it is fast per token but takes a few more minutes to start (compiled
+again in every job). Loading takes about 5 minutes once a job has its GPUs.
+
+**Removed models.** `qwen-27b-bf16` (the same without CUDA graphs) and `qwen-27b-fp8`
+(8-bit on one L40, 32,768-token window) are no longer run. Calls naming them, or the FP8
+model's Hugging Face name, get `qwen-27b-bf16-graphs` instead (`RETIRED` in `sessions.py`,
+also listed as `retired` by `GET /v1/models`), so wikis built on them and an old
+`GATEWAY_DEFAULT_MODEL` in `.env` keep working.
 
 **Adding a model:** add an entry to `MODELS` (and its key to the O2 flow's `model` choices),
 download it on Blythe with `slurm/jobs/setup_env.sbatch <Hugging Face name>` for each

@@ -18,10 +18,10 @@ from fastapi.testclient import TestClient
 from f.dhr.blythe import BlytheError
 from gateway.app import Gateway, Windmill, create_app, settings_from_env
 from gateway.openai_format import RequestError, parse_tool_calls, to_completion, to_prompt
-from gateway.sessions import MODELS, Settings
+from gateway.sessions import MODELS, RETIRED, Settings
 
 TOKENS = {"tok-rowan": "rshields2004", "tok-ks": "ks0610"}
-MODEL = Settings().default_model  # qwen-27b-bf16
+MODEL = Settings().default_model  # qwen-27b-bf16-graphs
 
 
 class Account:
@@ -517,68 +517,60 @@ def test_a_call_that_timed_out_doesn_t_break_the_session(setup):
     assert gateway.sessions[("ks0610", MODEL)].thread.is_alive()
 
 
-def test_the_default_is_full_precision_qwen_split_over_two_gpus(setup):
-    """qwen-27b-bf16 (26 Nov 2026): Qwen3.8-27B in BF16 on two L40s, with the settings of the
-    first two-GPU job that worked, and 131,072-token prompts."""
+def test_the_only_model_is_full_precision_qwen_with_cuda_graphs(setup):
+    """qwen-27b-bf16-graphs (1 Dec 2026: the only model left): Qwen3.8-27B in BF16 on two
+    L40s, CUDA graphs on (no enforce_eager), and 131,072-token prompts."""
     client, accounts, gateway = setup
     assert chat(client, model="default").status_code == 200
     ((run_id, run),) = accounts["ks0610"].runs.items()
-    assert MODEL == "qwen-27b-bf16"
+    assert MODEL == "qwen-27b-bf16-graphs" and set(MODELS) == {MODEL}
     assert accounts["ks0610"].resources[run_id] == {"gpus": 2, "mem_gb": 120}
     request = run["request"]
     assert request["model"] == "Qwen/Qwen3.8-27B" and request["max_model_len"] == 131072
     assert request["max_num_seqs"] == 64
-    assert request["engine"] == {
-        "tensor_parallel_size": 2,
-        "enforce_eager": True,
-        "disable_custom_all_reduce": True,
-    }
+    assert request["engine"] == {"tensor_parallel_size": 2, "disable_custom_all_reduce": True}
 
 
-def test_each_model_a_call_names_gets_its_own_job(setup):
-    """Models are chosen per call (so per wiki build): by key, or by Hugging Face name, as
-    WeKnora entries made before 26 Nov do. Two models run side by side, one job each."""
+def test_removed_models_lead_to_the_one_left(setup):
+    """Wikis built on a removed model still name it (their WeKnora entry, wiki.instances.model):
+    by key, or by Hugging Face name as entries made before 26 Nov do. Every one gets the same
+    job: one per person, not one per old name."""
     client, accounts, gateway = setup
     account = accounts["ks0610"]
-    assert chat(client, model="qwen-27b-bf16").json()["model"] == "qwen-27b-bf16"
-    fp8 = chat(client, model="Qwen/Qwen3.8-27B-FP8")
-    assert fp8.status_code == 200, fp8.text
-    assert fp8.json()["model"] == "qwen-27b-fp8"
-    assert chat(client, model="Qwen/Qwen3.8-27B").json()["model"] == "qwen-27b-bf16"  # default
-    requests = sorted(run["request"]["model"] for run in account.runs.values())
-    assert requests == ["Qwen/Qwen3.8-27B", "Qwen/Qwen3.8-27B-FP8"]  # two jobs, not three
-    fp8_run = next(r for r, run in account.runs.items() if "FP8" in run["request"]["model"])
-    assert account.resources[fp8_run] == {"gpus": None, "mem_gb": None}  # the job file's one
-    assert "engine" not in account.runs[fp8_run]["request"]
-    assert account.logins == ["tok-ks", "tok-ks"]  # one login per job, one after the other
+    for name in ("qwen-27b-bf16", "qwen-27b-fp8", "Qwen/Qwen3.8-27B-FP8", "Qwen/Qwen3.8-27B"):
+        reply = chat(client, model=name)
+        assert reply.status_code == 200, reply.text
+        assert reply.json()["model"] == "qwen-27b-bf16-graphs"
+    assert [run["request"]["model"] for run in account.runs.values()] == ["Qwen/Qwen3.8-27B"]
+    assert account.logins == ["tok-ks"]
 
     unknown = chat(client, model="gpt-4o")
-    assert unknown.status_code == 404 and "qwen-27b-fp8" in unknown.text
+    assert unknown.status_code == 404 and "qwen-27b-bf16-graphs" in unknown.text
     listed = client.get("/v1/models", headers={"Authorization": "Bearer tok-ks"}).json()
-    assert listed["default"] == "qwen-27b-bf16"
-    by_id = {m["id"]: m for m in listed["data"]}
-    assert set(by_id) == set(MODELS)
-    assert by_id["qwen-27b-fp8"]["context_window"] == 32768
-    assert by_id["qwen-27b-bf16"] == {
-        "id": "qwen-27b-bf16",
-        "object": "model",
-        "owned_by": "narratrace",
-        "label": "Qwen3.8 27B BF16",
-        "model": "Qwen/Qwen3.8-27B",
-        "context_window": 131072,
-        "concurrency": 64,
-        "gpus": 2,
-    }
+    assert listed["default"] == "qwen-27b-bf16-graphs"
+    assert listed["retired"] == RETIRED
+    assert listed["data"] == [
+        {
+            "id": "qwen-27b-bf16-graphs",
+            "object": "model",
+            "owned_by": "narratrace",
+            "label": "Qwen3.8 27B BF16 graphs",
+            "model": "Qwen/Qwen3.8-27B",
+            "context_window": 131072,
+            "concurrency": 64,
+            "gpus": 2,
+        }
+    ]
 
 
 def test_the_default_model_is_one_setting(monkeypatch):
-    monkeypatch.setenv("GATEWAY_DEFAULT_MODEL", "qwen-27b-fp8")
+    monkeypatch.setenv("GATEWAY_DEFAULT_MODEL", "qwen-27b-bf16-graphs")
     settings = settings_from_env()
-    assert settings.resolve("default") == settings.resolve(None) == "qwen-27b-fp8"
-    assert settings.resolve("Qwen/Qwen3.8-27B") == "qwen-27b-bf16"  # first with that name
+    assert settings.resolve("default") == settings.resolve(None) == "qwen-27b-bf16-graphs"
     assert settings.resolve("llama") is None
-    graphs = settings.server_request("qwen-27b-bf16-graphs")  # CUDA graphs on
-    assert graphs["engine"] == {"tensor_parallel_size": 2, "disable_custom_all_reduce": True}
+    # An .env written before 1 Dec still naming a removed model doesn't stop the gateway.
+    monkeypatch.setenv("GATEWAY_DEFAULT_MODEL", "qwen-27b-bf16")
+    assert settings_from_env().default_model == "qwen-27b-bf16-graphs"
     monkeypatch.setenv("GATEWAY_DEFAULT_MODEL", "fp16")
     with pytest.raises(ValueError, match="GATEWAY_DEFAULT_MODEL"):
         settings_from_env()
@@ -590,8 +582,8 @@ def test_start_returns_at_once_while_the_job_waits_days_for_gpus(setup):
     client, accounts, gateway = setup
     account, headers = accounts["ks0610"], {"Authorization": "Bearer tok-ks"}
     account.queued = True
-    started = client.post("/start?model=qwen-27b-bf16", headers=headers).json()
-    assert started["model"] == "qwen-27b-bf16"
+    started = client.post("/start?model=qwen-27b-bf16-graphs", headers=headers).json()
+    assert started["model"] == "qwen-27b-bf16-graphs"
     assert started["job_state"] == "submitted" and started["slurm"]["state"] == "PENDING"
     assert len(account.runs) == 1
     waiting = client.get("/status?refresh=true&model=default", headers=headers).json()
