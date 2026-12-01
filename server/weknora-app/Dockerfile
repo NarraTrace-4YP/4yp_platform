@@ -41,6 +41,16 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
         | sh -s -- -y --profile minimal --default-toolchain stable && \
     ./scripts/build-anydoc-lib.sh
 
+# Fix (1 Dec 2026). Problem: the build stopped with 'disallowed LTO section ".llvmbc" in #cgo
+# LDFLAGS: .../libanydoc_go.a'. Why: Go patch releases from 2026 check linker inputs and
+# refuse any that carry LLVM bitcode (a security fix: LTO data can run code at link time).
+# Rust's standard library ships with that bitcode embedded, so the anydoc archive has it;
+# Tencent built v0.9.0 with an older Go that didn't check. Solution: strip the bitcode
+# sections from the archive. They are only used for link-time optimisation, which cgo never
+# does, so the machine code is unchanged.
+RUN find third_party/anydoc-go/lib -name '*.a' \
+        -exec objcopy --remove-section=.llvmbc --remove-section=.llvmcmd {} \;
+
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
     COMMIT_ID=narratrace make build-prod GO_BUILD_TAGS=anydoc
