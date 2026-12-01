@@ -32,7 +32,7 @@ def main(
     max_tokens: int = 300,
     model: str = "default",
 ):
-    """model: a key from the gateway's catalogue (e.g. qwen-27b-fp8), or "default"."""
+    """model: a key from the gateway's catalogue (e.g. qwen-27b-bf16-graphs), or "default"."""
     messages = [{"role": "system", "content": system}] if system else []
     messages.append({"role": "user", "content": question})
     options: dict = {}

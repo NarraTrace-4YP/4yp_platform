@@ -144,9 +144,9 @@ export default function Overview() {
             In that space, add your own entry for the team model (Settings → Models → Add Model,
             chat, source API): provider Custom (OpenAI-compatible), base URL{' '}
             <code>http://llm-gateway:8000/v1</code>, your own Windmill token as the API key, model
-            name <code>Qwen/Qwen3.8-27B-FP8</code>, display name{' '}
-            <code>Qwen (&lt;your Windmill username&gt;)</code>, context window 32768, max output
-            tokens 8192. The flow uses only the entry with your name, so your builds run on your
+            name <code>default</code>, display name{' '}
+            <code>Qwen (&lt;your Windmill username&gt;)</code>, context window 131072. Each build
+            sets the rest. The flow uses only the entry with your name, so your builds run on your
             own Blythe account and never on someone else’s.
           </li>
           <li>

@@ -206,7 +206,7 @@ services:
       WINDMILL_WORKSPACE: dhr
       # The model calls get when they name none (or "default"): a key of MODELS in
       # gateway/sessions.py (gateway/README.md, "Models"). Set GATEWAY_DEFAULT_MODEL in .env.
-      GATEWAY_DEFAULT_MODEL: ${GATEWAY_DEFAULT_MODEL:-qwen-27b-bf16}
+      GATEWAY_DEFAULT_MODEL: ${GATEWAY_DEFAULT_MODEL:-qwen-27b-bf16-graphs}
     ports:
       - "127.0.0.1:${LLM_GATEWAY_HOST_PORT:-8100}:8000"
     volumes:
