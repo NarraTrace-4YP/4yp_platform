@@ -811,3 +811,93 @@ def test_no_key_without_a_complete_blythe_set_up(setup, monkeypatch):
     reply = client.post("/keys", headers={"Authorization": "Bearer tok-ks"})
     assert reply.status_code == 400 and "Blythe" in reply.json()["error"]["message"]
     assert gateway.keys.variables("ks0610") is None
+
+
+# --- 4 Dec 2026: work waiting for the model is never given up -------------------------------
+# WeKnora (calling with a gateway key) hears "model unavailable" instead of waiting an hour,
+# sends the call again later without using a retry (server/weknora-app/narratrace.patch), and
+# a call sent again gets the first one's answer instead of a second place in the job's queue.
+
+
+@pytest.fixture
+def weknora(setup, monkeypatch):
+    import gateway.app as app_module
+
+    monkeypatch.setattr(app_module, "load_account", fake_load_account)
+    client, accounts, gateway = setup
+    gateway.settings.unavailable_seconds = 0.3
+    gateway.settings.patient_seconds = 5
+    key = client.post("/keys", headers={"Authorization": "Bearer tok-ks"}).json()["key"]
+    return client, accounts["ks0610"], gateway, key
+
+
+def test_weknora_hears_model_unavailable_while_the_job_waits_for_a_gpu(weknora):
+    from gateway.app import MODEL_UNAVAILABLE
+
+    client, account, gateway, key = weknora
+    account.queued = True  # SLURM keeps the job queued: no GPU yet
+    reply = chat(client, token=key)
+    assert reply.status_code == 503, reply.text
+    body = reply.json()["error"]
+    assert body["code"] == MODEL_UNAVAILABLE and MODEL_UNAVAILABLE in body["message"]
+    assert reply.headers["Retry-After"] == "60"
+    (record,) = calls(client)
+    assert record["status"] == "unavailable" and "GPU" in record["error"]
+    assert len(record["prompt"]) == 24
+
+    # A Windmill token's call (our own scripts) still waits, as before.
+    gateway.settings.timeout_seconds = 0.6
+    started = time.monotonic()
+    assert chat(client, messages=[{"role": "user", "content": "other"}]).status_code == 504
+    assert time.monotonic() - started >= 0.5
+
+
+def test_a_call_sent_again_waits_for_the_first_and_the_gpu_does_it_once(weknora):
+    client, account, gateway, key = weknora
+    account.paused = True  # the job is up but busy
+    gateway.settings.patient_seconds = 0.4
+    assert chat(client, token=key).status_code == 503  # gave up waiting: "send it again"
+    assert len(all_prompts(account)) == 1
+    replies = []
+    threads = [
+        threading.Thread(target=lambda: replies.append(chat(client, token=key))) for _ in range(2)
+    ]
+    gateway.settings.patient_seconds = 5
+    for thread in threads:
+        thread.start()
+    time.sleep(0.3)
+    account.paused = False
+    for thread in threads:
+        thread.join()
+    assert [r.status_code for r in replies] == [200, 200]
+    assert len(all_prompts(account)) == 1  # three sends, one prompt for the GPU
+    # Answered now, so sending it again is answered at once, still without the GPU.
+    again = chat(client, token=key)
+    assert again.status_code == 200
+    assert again.json()["choices"][0]["message"]["content"] == "echo: hello"
+    assert len(all_prompts(account)) == 1
+    records = calls(client)
+    assert [r["status"] for r in records] == ["unavailable", "ok", "ok", "ok"]
+    assert len({r["prompt"] for r in records}) == 1
+
+
+def test_a_failing_job_is_model_unavailable_for_weknora_but_not_a_bad_prompt(weknora):
+    from gateway.app import MODEL_UNAVAILABLE
+
+    client, account, gateway, key = weknora
+    account.fail_every_start = "CUDA out of memory"
+    reply = chat(client, token=key)
+    assert reply.status_code == 503 and reply.json()["error"]["code"] == MODEL_UNAVAILABLE
+    assert "CUDA out of memory" in reply.json()["error"]["message"]
+    account.fail_every_start = None
+    reply = chat(client, token=key, messages=[{"role": "user", "content": "TOO LONG"}])
+    assert reply.status_code == 400  # the call itself is wrong: no retrying helps
+    reply = chat(client, token=key, messages=[{"role": "user", "content": "BAD"}])
+    assert reply.status_code == 400
+
+
+def test_other_callers_calls_are_never_shared(setup):
+    client, accounts, _ = setup
+    assert chat(client).status_code == 200
+    assert chat(client).status_code == 200
+    assert len(all_prompts(accounts["ks0610"])) == 2

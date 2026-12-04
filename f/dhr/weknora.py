@@ -493,6 +493,12 @@ class WeKnora:
                 return found
             page += 1
 
+    def reparse(self, knowledge_id: str) -> dict:
+        """Runs one uploaded document through WeKnora again: its chunks, knowledge graph and
+        wiki pages are redone, with the knowledge base's own settings (f/dhr/O2/completeness.py
+        uses it for a review whose work WeKnora dropped)."""
+        return _data(self.request("POST", f"/knowledge/{knowledge_id}/reparse", json={}))
+
     # --- the wiki -----------------------------------------------------------------------
 
     def wiki_stats(self, kb_id: str) -> dict:

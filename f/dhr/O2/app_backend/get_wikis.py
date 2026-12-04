@@ -34,7 +34,15 @@ SELECT i.instance_id, i.name, i.created_by, i.created_at, i.finished_at, i.saved
             WHERE d.instance_id = i.instance_id GROUP BY parse_status) t) AS review_status,
        (SELECT count(*) FROM wiki.model_calls c WHERE c.instance_id = i.instance_id) AS n_calls,
        (SELECT count(*) FROM wiki.model_calls c
-        WHERE c.instance_id = i.instance_id AND c.status <> 'ok') AS n_failed_calls
+        WHERE c.instance_id = i.instance_id AND c.status <> 'ok') AS n_failed_calls,
+       -- Not answered and never answered later either (distinct prompts; f/dhr/O2/wiki_store.py)
+       (SELECT count(DISTINCT coalesce(c.prompt, c.call_id)) FROM wiki.model_calls c
+        WHERE c.instance_id = i.instance_id AND c.status <> 'ok'
+          AND (c.prompt IS NULL OR NOT EXISTS (
+               SELECT 1 FROM wiki.model_calls a WHERE a.instance_id = c.instance_id
+                 AND a.prompt = c.prompt AND a.status = 'ok'))) AS n_never_answered,
+       (SELECT count(*) FROM wiki.repairs r WHERE r.instance_id = i.instance_id) AS n_rerun,
+       (SELECT coalesce(max(round), 0) FROM wiki.repairs r WHERE r.instance_id = i.instance_id) AS repair_rounds
 FROM wiki.instances AS i
 ORDER BY i.created_at DESC
 """
@@ -62,6 +70,9 @@ BUILD_COLUMNS = (
     "review_status",
     "n_calls",
     "n_failed_calls",
+    "n_never_answered",
+    "n_rerun",
+    "repair_rounds",
 )
 # One row per review. (Builds made on 25 Nov while reviews were briefly uploaded in parts have
 # several rows per review, added up here: "completed" once every one is.)

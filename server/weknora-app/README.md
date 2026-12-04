@@ -32,10 +32,24 @@ problem, why it matters and the fix.
    that already exists, the model was shown the 5 most similar page names
    (`dedupCandidateTopK`). Across 100 reviews the same agency is written many ways, so it
    is now 10.
+5. **Work waiting for the model is never given up** (4 Dec 2026). Tencent's code gives
+   each piece of model work a few retries (a knowledge-graph chunk 4 attempts, a review's
+   wiki step 6 quick tries), then drops it, records it only in its `task_dead_letters`
+   table and still counts the review as done. Our GPU can be unavailable for hours (2-3
+   Dec: 15), so the DHRC-100 build lost the wiki pages of 31 reviews and part of its
+   graph. The LLM gateway now answers WeKnora's calls with a 503 carrying
+   `narratrace_model_unavailable` when the model is unavailable (no GPU yet, the job
+   ended, Blythe unreachable). Such a failure never uses a retry: asynq is told it isn't
+   a failure (`IsFailure` in `internal/router/task.go`, `internal/router/narratrace_task.go`)
+   and tries the task again a minute later, and a wiki step goes back in the queue with its
+   count unchanged (`requeueFailedOps`, section 3 of `wiki_narratrace.go`). Other errors
+   keep Tencent's limits. `internal/types/narratrace_model_unavailable.go` recognises the
+   marker. As a second safety net the pipeline itself runs a review again if it is still
+   missing work when WeKnora goes quiet (`f/dhr/O2/completeness.py`).
 
 ## Checks
 
-The "WeKnora patch" job in `.github/workflows/checks.yml` applies the patch to a clean
+The "WeKnora patch" workflow (`.github/workflows/weknora.yml`) applies the patch to a clean
 v0.9.0, builds the program and runs the wiki tests, on every pull request. The patch was
 written without a Go 1.26 toolchain to hand, so that job is its first compile: merge only
 once it passes.

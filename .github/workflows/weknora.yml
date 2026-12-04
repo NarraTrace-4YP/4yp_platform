@@ -29,7 +29,7 @@ jobs:
           cache-dependency-path: weknora/go.sum
       - name: gofmt
         working-directory: weknora
-        run: test -z "$(gofmt -l internal/agent internal/application/service)"
+        run: test -z "$(gofmt -l internal/agent internal/application/service internal/router internal/types)"
       # Without the anydoc tag (the Rust document parser), which the patch doesn't touch:
       # the Docker build on the server links it as Tencent's image does.
       - name: Build
@@ -37,4 +37,8 @@ jobs:
         run: CGO_ENABLED=1 go build -o /tmp/WeKnora ./cmd/server
       - name: Wiki tests
         working-directory: weknora
-        run: go test ./internal/agent/ ./internal/application/service/ -run 'Wiki|Linkify|Taxonomy|Dedup|Fresh'
+        run: go test ./internal/agent/ ./internal/application/service/ -run 'Wiki|Linkify|Taxonomy|Dedup|Fresh|ModelUnavailable'
+      # 4 Dec 2026: "the model was unavailable" never uses a task's retry budget.
+      - name: Task retry tests
+        working-directory: weknora
+        run: go test ./internal/router/ -run 'ModelUnavailable'

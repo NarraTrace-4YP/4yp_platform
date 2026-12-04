@@ -35,4 +35,26 @@ psql -v ON_ERROR_STOP=1 -d weknora <<-'SQL'
 	WHERE extname IN ('uuid-ossp', 'vector', 'pg_trgm', 'pg_search');
 	SQL
 
+# The pipelines may read one table of WeKnora's: task_dead_letters, its record of work it gave
+# up on, so that no wiki build counts as finished with work missing (f/dhr/O2/completeness.py,
+# 4 Dec 2026). Read only, and nothing else of WeKnora's. The pipeline login switches to the
+# "team" role on connecting (postgres/20-project.sh), so the grants go to team. WeKnora makes
+# the table when it first starts, after this has run: on a new server the grant is added at
+# the next start (server/update.sh).
+psql -v ON_ERROR_STOP=1 -d postgres <<-'SQL'
+	SELECT 'GRANT CONNECT ON DATABASE weknora TO team'
+	WHERE EXISTS (SELECT FROM pg_roles WHERE rolname = 'team') \gexec
+	SQL
+psql -v ON_ERROR_STOP=1 -d weknora <<-'SQL'
+	DO $$
+	BEGIN
+	    IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'team') THEN
+	        GRANT USAGE ON SCHEMA public TO team;
+	        IF to_regclass('public.task_dead_letters') IS NOT NULL THEN
+	            GRANT SELECT ON public.task_dead_letters TO team;
+	        END IF;
+	    END IF;
+	END $$;
+	SQL
+
 echo "WeKnora database ready."

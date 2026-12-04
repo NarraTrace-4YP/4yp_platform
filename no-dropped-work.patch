@@ -1,0 +1,2243 @@
+diff --git a/.github/workflows/weknora.yml b/.github/workflows/weknora.yml
+index b55c64d..8ab7732 100644
+--- a/.github/workflows/weknora.yml
++++ b/.github/workflows/weknora.yml
+@@ -29,7 +29,7 @@ jobs:
+           cache-dependency-path: weknora/go.sum
+       - name: gofmt
+         working-directory: weknora
+-        run: test -z "$(gofmt -l internal/agent internal/application/service)"
++        run: test -z "$(gofmt -l internal/agent internal/application/service internal/router internal/types)"
+       # Without the anydoc tag (the Rust document parser), which the patch doesn't touch:
+       # the Docker build on the server links it as Tencent's image does.
+       - name: Build
+@@ -37,4 +37,8 @@ jobs:
+         run: CGO_ENABLED=1 go build -o /tmp/WeKnora ./cmd/server
+       - name: Wiki tests
+         working-directory: weknora
+-        run: go test ./internal/agent/ ./internal/application/service/ -run 'Wiki|Linkify|Taxonomy|Dedup|Fresh'
++        run: go test ./internal/agent/ ./internal/application/service/ -run 'Wiki|Linkify|Taxonomy|Dedup|Fresh|ModelUnavailable'
++      # 4 Dec 2026: "the model was unavailable" never uses a task's retry budget.
++      - name: Task retry tests
++        working-directory: weknora
++        run: go test ./internal/router/ -run 'ModelUnavailable'
+diff --git a/compose.yaml b/compose.yaml
+index fb6f54b..2a3fe15 100644
+--- a/compose.yaml
++++ b/compose.yaml
+@@ -273,7 +273,7 @@ services:
+     # Tencent's v0.9.0 with our patch compiled in (server/weknora-app: Dockerfile, README.md,
+     # narratrace.patch). The first build after merging takes a while; later ones are cached.
+     build: ./server/weknora-app
+-    image: narratrace/weknora-app:v0.9.0-nt1
++    image: narratrace/weknora-app:v0.9.0-nt2
+     restart: unless-stopped
+     environment:
+       GIN_MODE: release
+diff --git a/docs/weknora.md b/docs/weknora.md
+index fccd0e2..d1c9bef 100644
+--- a/docs/weknora.md
++++ b/docs/weknora.md
+@@ -82,11 +82,37 @@ which reads `WEKNORA_WIKI_MAX_CONTENT_CHARS` characters (300,000 in `compose.yam
+ 
+ ### Our WeKnora build
+ 
+-`server/weknora-app/narratrace.patch` changes four things compiled into WeKnora v0.9.0
++`server/weknora-app/narratrace.patch` changes five things compiled into WeKnora v0.9.0
+ (`server/weknora-app/README.md` has the details): the read limit above, links across the
+ whole wiki rather than one batch at a time, English examples in the folder-planning prompt
+-(no more Chinese folder names), and 10 instead of 5 look-alike pages offered when merging
+-duplicates. `server/update.sh` builds the image; the first build takes a while.
++(no more Chinese folder names), 10 instead of 5 look-alike pages offered when merging
++duplicates, and (4 Dec 2026) work waiting for the model is never given up (below).
++`server/update.sh` builds the image; the first build takes a while.
++
++## No work is dropped (4 Dec 2026)
++
++Before 4 Dec, a long wait for a GPU could make WeKnora give up on part of a build and the
++pipeline still mark it built: the DHRC-100 build lost all wiki pages for 31 of its 100
++reviews and part of its knowledge graph during a 15-hour wait. Now:
++
++- **WeKnora keeps the work.** The gateway tells WeKnora "model unavailable" while there is
++  no GPU, and our WeKnora build tries the call again a minute later without using up a
++  retry, for as long as it takes. Errors that retrying can't fix (a prompt too long, a
++  refused request) still end the work after WeKnora's usual retries.
++- **A build isn't built until nothing is missing.** When WeKnora goes quiet, `check_wiki`
++  looks for reviews WeKnora failed, reviews with no summary page (WeKnora writes one per
++  review), and work WeKnora gave up on (its `task_dead_letters` table, which the pipeline's
++  login may read). Each such review is run again in WeKnora (its chunks, graph and wiki
++  pages are redone) and the build keeps building; the O2 app's status note says which and
++  why, and `wiki.repairs` keeps a row per re-run. A review still missing work after 3
++  re-runs fails the build, naming it, rather than the build counting as built.
++- **The O2 app counts calls honestly.** Calls "not answered at first" (most: no GPU yet,
++  sent again and answered later) are shown apart from calls **never answered**.
++
++To finish an older build that was marked built with work missing, run the flow
++`f/dhr/O2/repair` with its `instance_id` (you must have made it). It runs only the reviews
++missing work again, in place, then checks the build like a new one and copies it into the
++analysis graph again. A build with nothing missing is left as it is.
+ 
+ ## Deleting a wiki
+ 
+diff --git a/f/dhr/O2/app.raw_app/WikisTab.tsx b/f/dhr/O2/app.raw_app/WikisTab.tsx
+index 72d5a43..a39eef7 100644
+--- a/f/dhr/O2/app.raw_app/WikisTab.tsx
++++ b/f/dhr/O2/app.raw_app/WikisTab.tsx
+@@ -21,8 +21,8 @@ export default function WikisTab({ builds, build, onChoose }: Props) {
+       <div className="page">
+         <h2>No wikis yet</h2>
+         <p>
+-          Run <code>f/dhr/O2/pipeline</code> in Windmill to build the first one. The Overview
+-          lists what to set up first.
++          Run <code>f/dhr/O2/pipeline</code> in Windmill to build the first one. The Overview lists
++          what to set up first.
+         </p>
+       </div>
+     )
+@@ -70,7 +70,19 @@ export default function WikisTab({ builds, build, onChoose }: Props) {
+                   <td className="num">
+                     {b.n_calls ? formatNumber(b.n_calls) : '—'}
+                     {b.n_failed_calls > 0 && (
+-                      <div className="error small">{formatNumber(b.n_failed_calls)} not answered</div>
++                      <div className="muted small">
++                        {formatNumber(b.n_failed_calls)} not answered at first
++                      </div>
++                    )}
++                    {b.n_never_answered > 0 && (
++                      <div className="error small">
++                        {formatNumber(b.n_never_answered)} never answered
++                      </div>
++                    )}
++                    {b.n_rerun > 0 && (
++                      <div className="muted small">
++                        {formatNumber(b.n_rerun)} review(s) run again
++                      </div>
+                     )}
+                   </td>
+                   <td>
+@@ -139,17 +151,25 @@ function BuildDetail({ build }: { build: Build }) {
+         </dd>
+         <dt>Knowledge graph</dt>
+         <dd>{kb?.knowledge_graph ? 'on (see the Knowledge graph tab)' : 'off'}</dd>
+-        {kb && (kb.ingest_batch_size || kb.ingest_map_parallel || kb.ingest_reduce_parallel || kb.ingest_max_inflight) ? (
++        {kb &&
++        (kb.ingest_batch_size ||
++          kb.ingest_map_parallel ||
++          kb.ingest_reduce_parallel ||
++          kb.ingest_max_inflight) ? (
+           <>
+             <dt>Throughput</dt>
+             <dd className="small">
+-              batch {kb.ingest_batch_size || 'default'} · read {kb.ingest_map_parallel || 'default'} ·
+-              write {kb.ingest_reduce_parallel || 'default'} · batches {kb.ingest_max_inflight || 'default'}
++              batch {kb.ingest_batch_size || 'default'} · read {kb.ingest_map_parallel || 'default'}{' '}
++              · write {kb.ingest_reduce_parallel || 'default'} · batches{' '}
++              {kb.ingest_max_inflight || 'default'}
+             </dd>
+           </>
+         ) : null}
+         <dt>Template labels</dt>
+-        <dd>{GUIDANCES[build.settings.template_guidance ?? 'none'] ?? build.settings.template_guidance}</dd>
++        <dd>
++          {GUIDANCES[build.settings.template_guidance ?? 'none'] ??
++            build.settings.template_guidance}
++        </dd>
+         <dt>Granularity</dt>
+         <dd>{build.settings.granularity ?? 'standard'}</dd>
+         <dt>Model</dt>
+@@ -167,7 +187,11 @@ function BuildDetail({ build }: { build: Build }) {
+           <h3>Pages by type</h3>
+           <div className="type-bar" role="img" aria-label="Pages by type">
+             {types.map(([t, n]) => (
+-              <span key={t} style={{ flexGrow: n, background: typeColour(t) }} title={`${t}: ${n}`} />
++              <span
++                key={t}
++                style={{ flexGrow: n, background: typeColour(t) }}
++                title={`${t}: ${n}`}
++              />
+             ))}
+           </div>
+           <ul className="legend">
+@@ -217,20 +241,20 @@ function BuildDetail({ build }: { build: Build }) {
+         </table>
+       </div>
+       <p className="muted small">
+-        Joined: paragraphs rejoined across a page break before upload. * WeKnora’s wiki reads
+-        only the first {formatNumber(WIKI_READ_LIMIT)} characters of each review, so its pages
+-        come from the start of this one.
++        Joined: paragraphs rejoined across a page break before upload. * WeKnora’s wiki reads only
++        the first {formatNumber(WIKI_READ_LIMIT)} characters of each review, so its pages come from
++        the start of this one.
+       </p>
+ 
+       <ModelCallHistory build={build} />
+ 
+       <h3>Deleting this wiki</h3>
+       <p className="small">
+-        To delete it completely (WeKnora’s knowledge base, its pages and knowledge graph, the
+-        copy shown here, and the model job it left running on Blythe), run{' '}
+-        <code>f/dhr/O2/delete_wiki</code> in Windmill with <code>{build.instance_id}</code> as
+-        both <code>instance_id</code> and <code>confirm</code>. Only {build.created_by}, who
+-        made it, can.
++        To delete it completely (WeKnora’s knowledge base, its pages and knowledge graph, the copy
++        shown here, and the model job it left running on Blythe), run{' '}
++        <code>f/dhr/O2/delete_wiki</code> in Windmill with <code>{build.instance_id}</code> as both{' '}
++        <code>instance_id</code> and <code>confirm</code>. Only {build.created_by}, who made it,
++        can.
+       </p>
+ 
+       <details className="instructions">
+@@ -290,8 +314,8 @@ function ModelCallHistory({ build }: { build: Build }) {
+       {!error && !calls && <p className="muted small">Loading…</p>}
+       {calls && calls.calls === 0 && (
+         <p className="small">
+-          None recorded yet. Calls are copied in at every check while the build runs. For a
+-          build from before 29 Nov 2026, {build.created_by} can fetch them by running{' '}
++          None recorded yet. Calls are copied in at every check while the build runs. For a build
++          from before 29 Nov 2026, {build.created_by} can fetch them by running{' '}
+           <code>f/dhr/O2/model_calls</code> in Windmill with <code>{build.instance_id}</code>.
+         </p>
+       )}
+@@ -300,15 +324,20 @@ function ModelCallHistory({ build }: { build: Build }) {
+           <p className="small">
+             {formatNumber(calls.calls)} calls
+             {calls.failed > 0 && (
+-              <span className="error"> ({formatNumber(calls.failed)} not answered)</span>
+-            )}{' '}
+-            · {formatNumber(calls.prompt_tokens)} tokens in, {formatNumber(calls.completion_tokens)}{' '}
+-            out · {formatDateTime(calls.first)} to {formatDateTime(calls.last)}
++              <span className="muted"> ({formatNumber(calls.failed)} not answered at first</span>
++            )}
++            {calls.failed > 0 && calls.never_answered > 0 && (
++              <span className="error">, {formatNumber(calls.never_answered)} never answered</span>
++            )}
++            {calls.failed > 0 && calls.never_answered === 0 && ', all answered later'}
++            {calls.failed > 0 && ')'} · {formatNumber(calls.prompt_tokens)} tokens in,{' '}
++            {formatNumber(calls.completion_tokens)} out · {formatDateTime(calls.first)} to{' '}
++            {formatDateTime(calls.last)}
+           </p>
+           {calls.matched.some((m) => m !== 'tag') && (
+             <p className="note small">
+-              This build is from before calls were tagged, so its calls were matched by who
+-              ran it, its model and when it ran.
++              This build is from before calls were tagged, so its calls were matched by who ran it,
++              its model and when it ran.
+               {calls.matched.includes('time-shared') &&
+                 ' Another build of theirs on the same model ran at the same time, so some of these calls may be that build’s.'}
+             </p>
+@@ -319,7 +348,8 @@ function ModelCallHistory({ build }: { build: Build }) {
+                 <tr>
+                   <th>Wiki step</th>
+                   <th className="num">Calls</th>
+-                  <th className="num">Not answered</th>
++                  <th className="num">Not answered at first</th>
++                  <th className="num">Never answered</th>
+                   <th className="num">Tokens in</th>
+                   <th className="num">Tokens out</th>
+                   <th className="num">Time (total)</th>
+@@ -331,6 +361,9 @@ function ModelCallHistory({ build }: { build: Build }) {
+                     <td>{CALL_STEPS[s.purpose] ?? s.purpose}</td>
+                     <td className="num">{formatNumber(s.calls)}</td>
+                     <td className="num">{s.failed ? formatNumber(s.failed) : '—'}</td>
++                    <td className={`num${s.never_answered ? ' error' : ''}`}>
++                      {s.never_answered ? formatNumber(s.never_answered) : '—'}
++                    </td>
+                     <td className="num">{formatNumber(s.prompt_tokens)}</td>
+                     <td className="num">{formatNumber(s.completion_tokens)}</td>
+                     <td className="num">{formatSeconds(s.seconds)}</td>
+@@ -341,7 +374,9 @@ function ModelCallHistory({ build }: { build: Build }) {
+           </div>
+           <p className="muted small">
+             Time includes waiting: for a GPU, and behind other calls the model was already
+-            answering.
++            answering. A call not answered at first (usually: no GPU yet) is sent again by WeKnora
++            until it is answered; “never answered” counts the ones that weren’t. A build isn’t
++            marked built while a review is missing work: that review is run again first.
+           </p>
+ 
+           <details className="instructions">
+diff --git a/f/dhr/O2/app.raw_app/shared.ts b/f/dhr/O2/app.raw_app/shared.ts
+index 8e0d104..37267dd 100644
+--- a/f/dhr/O2/app.raw_app/shared.ts
++++ b/f/dhr/O2/app.raw_app/shared.ts
+@@ -55,7 +55,10 @@ export type Build = {
+   progress: Progress | null
+   review_status: Record<string, number>
+   n_calls: number // model calls recorded for it (wiki.model_calls)
+-  n_failed_calls: number
++  n_failed_calls: number // not answered when made (most are sent again and answered later)
++  n_never_answered: number // not answered when made and never answered later either
++  n_rerun: number // reviews run again because work was missing (wiki.repairs)
++  repair_rounds: number
+   documents: ReviewRow[]
+ }
+ 
+@@ -64,6 +67,7 @@ export type CallStep = {
+   purpose: string
+   calls: number
+   failed: number
++  never_answered: number
+   prompt_tokens: number
+   completion_tokens: number
+   seconds: number
+@@ -73,7 +77,7 @@ export type ModelCall = {
+   at: string
+   model: string | null
+   purpose: string
+-  status: 'ok' | 'error' | 'timeout'
++  status: 'ok' | 'error' | 'timeout' | 'unavailable'
+   failure: string | null
+   seconds: number | null
+   prompt_tokens: number
+@@ -83,6 +87,7 @@ export type ModelCall = {
+ export type ModelCalls = {
+   calls: number
+   failed: number
++  never_answered: number
+   prompt_tokens: number
+   completion_tokens: number
+   first: string | null
+diff --git a/f/dhr/O2/app_backend/get_model_calls.py b/f/dhr/O2/app_backend/get_model_calls.py
+index 43e28e6..809d973 100644
+--- a/f/dhr/O2/app_backend/get_model_calls.py
++++ b/f/dhr/O2/app_backend/get_model_calls.py
+@@ -32,6 +32,8 @@ def failure(status: str, error: str | None) -> str | None:
+         return None
+     if status == "timeout":
+         return "no answer in time (waiting for a GPU?)"
++    if status == "unavailable":
++        return "model unavailable (waiting for a GPU): sent again later"
+     text = (error or "").lower()
+     if text.startswith("prompt too long"):
+         return "prompt too long for the model"
+diff --git a/f/dhr/O2/app_backend/get_wikis.py b/f/dhr/O2/app_backend/get_wikis.py
+index a4b243d..6890c1e 100644
+--- a/f/dhr/O2/app_backend/get_wikis.py
++++ b/f/dhr/O2/app_backend/get_wikis.py
+@@ -34,7 +34,15 @@ SELECT i.instance_id, i.name, i.created_by, i.created_at, i.finished_at, i.saved
+             WHERE d.instance_id = i.instance_id GROUP BY parse_status) t) AS review_status,
+        (SELECT count(*) FROM wiki.model_calls c WHERE c.instance_id = i.instance_id) AS n_calls,
+        (SELECT count(*) FROM wiki.model_calls c
+-        WHERE c.instance_id = i.instance_id AND c.status <> 'ok') AS n_failed_calls
++        WHERE c.instance_id = i.instance_id AND c.status <> 'ok') AS n_failed_calls,
++       -- Not answered and never answered later either (distinct prompts; f/dhr/O2/wiki_store.py)
++       (SELECT count(DISTINCT coalesce(c.prompt, c.call_id)) FROM wiki.model_calls c
++        WHERE c.instance_id = i.instance_id AND c.status <> 'ok'
++          AND (c.prompt IS NULL OR NOT EXISTS (
++               SELECT 1 FROM wiki.model_calls a WHERE a.instance_id = c.instance_id
++                 AND a.prompt = c.prompt AND a.status = 'ok'))) AS n_never_answered,
++       (SELECT count(*) FROM wiki.repairs r WHERE r.instance_id = i.instance_id) AS n_rerun,
++       (SELECT coalesce(max(round), 0) FROM wiki.repairs r WHERE r.instance_id = i.instance_id) AS repair_rounds
+ FROM wiki.instances AS i
+ ORDER BY i.created_at DESC
+ """
+@@ -62,6 +70,9 @@ BUILD_COLUMNS = (
+     "review_status",
+     "n_calls",
+     "n_failed_calls",
++    "n_never_answered",
++    "n_rerun",
++    "repair_rounds",
+ )
+ # One row per review. (Builds made on 25 Nov while reviews were briefly uploaded in parts have
+ # several rows per review, added up here: "completed" once every one is.)
+diff --git a/f/dhr/O2/check_wiki/check_wiki.py b/f/dhr/O2/check_wiki/check_wiki.py
+index 25de2b3..2e39b00 100644
+--- a/f/dhr/O2/check_wiki/check_wiki.py
++++ b/f/dhr/O2/check_wiki/check_wiki.py
+@@ -36,8 +36,15 @@ database into wiki.kg_nodes / wiki.kg_relations (f/dhr/O2/kgraph.py) for the O2
+ graph database can't be read, the check says so in its result and carries on.
+ 
+ The flow runs this every few minutes until the build has been quiet (every review finished,
+-nothing queued, builder idle) on `quiet_needed` checks in a row, then marks the build
+-"built". Safe to run on its own at any time for any build you made.
++nothing queued, builder idle) on `quiet_needed` checks in a row. Then, before the build is
++marked "built", it checks that nothing is missing (4 Dec 2026, f/dhr/O2/completeness.py:
++"calls simply can not be ignored if they were attempted"): a review WeKnora failed, one with
++no summary page, or one whose wiki or knowledge-graph work WeKnora gave up on, is run again
++in WeKnora and the checks carry on; a review still missing work after `max_reruns` re-runs
++fails the build, naming it, instead of it counting as built. Only the build's creator's
++checks do this (the re-runs call the model through their WeKnora entry); anyone else's
++check leaves a quiet build's status alone. Safe to run on its own at any time for any build
++you made: for a finished build, f/dhr/O2/repair runs it after starting the model.
+ """
+ 
+ from __future__ import annotations
+@@ -46,6 +53,7 @@ from ...db import apply_migrations, connect
+ from ...llm import calls as llm_calls
+ from ...llm import describe_gateway, gateway_status
+ from ...weknora import WeKnora
++from ..completeness import describe, settle
+ from ..folders import ask_model, english_folders, model_is_up
+ from ..kgraph import copy_graph
+ from ..progress import FINISHED, build_progress, report
+@@ -60,7 +68,7 @@ from ..wiki_store import (
+ )
+ 
+ 
+-def main(instance_id: str, quiet_before: int = 0, quiet_needed: int = 2):
++def main(instance_id: str, quiet_before: int = 0, quiet_needed: int = 2, max_reruns: int = 3):
+     wk = WeKnora()
+     with connect() as conn:
+         apply_migrations(conn)
+@@ -152,12 +160,56 @@ def main(instance_id: str, quiet_before: int = 0, quiet_needed: int = 2):
+         idle = not stats.get("is_active") and not stats.get("pending_tasks")
+         quiet = quiet_before + 1 if all_finished and idle else 0
+         done = quiet >= quiet_needed
+-        if done:
+-            note = f"{len(failed)} file(s) failed in WeKnora" if failed else None
+-            set_status(conn, instance_id, "built", note, finished=True)
+-            release_build(wk, build)
++        completeness = None
++        if done and build["created_by"] != runner():
++            # Only the creator's check may run reviews again: leave the status alone.
++            done, completeness = False, {"skipped": "only the build's creator finishes it"}
++        elif done:
++            completeness = settle(conn, wk, instance_id, kb_id, max_reruns)
++            rounds, reran = conn.execute(
++                "SELECT coalesce(max(round), 0), count(DISTINCT doc_id) FROM wiki.repairs"
++                " WHERE instance_id = %s",
++                (instance_id,),
++            ).fetchone()
++            if completeness["complete"]:
++                notes = []
++                if reran:
++                    notes.append(f"{reran} review(s) were run again ({rounds} round(s))")
++                if not completeness["dead_letters_checked"]:
++                    notes.append("WeKnora's records of dropped work couldn't be read")
++                set_status(conn, instance_id, "built", "; ".join(notes) or None, finished=True)
++                release_build(wk, build)
++            elif "rerun" in completeness:
++                done, quiet = False, 0
++                again = completeness["rerun"]
++                print(
++                    f"Not finished: running {len(again)} review(s) again in WeKnora"
++                    f" (round {completeness['round']}): {describe(again)}",
++                    flush=True,
++                )
++                set_status(
++                    conn,
++                    instance_id,
++                    "building",
++                    f"Running {len(again)} review(s) again (round {completeness['round']}):"
++                    f" {describe(again, 3)}",
++                )
++            else:
++                stuck = completeness["gave_up"]
++                note = (
++                    f"{len(stuck)} review(s) still missing work after {max_reruns} re-run(s):"
++                    f" {describe(stuck)}"
++                )
++                print(f"The build failed: {note}", flush=True)
++                set_status(conn, instance_id, "failed", note[:2000], finished=True)
++                release_build(wk, build)
+         else:
+-            set_status(conn, instance_id, "building", None)
++            # Keep saying which reviews are being run again while they run.
++            (note,) = conn.execute(
++                "SELECT status_note FROM wiki.instances WHERE instance_id = %s", (instance_id,)
++            ).fetchone()
++            keep = note if (note or "").startswith("Running ") else None
++            set_status(conn, instance_id, "building", keep)
+     report(progress, 99 if done else None)
+     if done:
+         print(f"The build is finished: {quiet_needed} quiet checks in a row.", flush=True)
+@@ -174,6 +226,7 @@ def main(instance_id: str, quiet_before: int = 0, quiet_needed: int = 2):
+         "knowledge_graph": graph,
+         "folders": folders,
+         "model_calls": model_calls,
++        "completeness": completeness,
+         "progress": progress["line"],
+         "percent": 100 if done else progress["percent"],
+     }
+diff --git a/f/dhr/O2/completeness.py b/f/dhr/O2/completeness.py
+new file mode 100644
+index 0000000..45b00c5
+--- /dev/null
++++ b/f/dhr/O2/completeness.py
+@@ -0,0 +1,207 @@
++"""O2: no build counts as finished with work missing (4 Dec 2026).
++
++Problem (Rowan, 4 Dec 2026): the DHRC-100 build was marked "built" with 31 of its 100
++reviews giving no wiki page at all, only 33 summary pages, and part of its knowledge graph
++missing. Why: during a 15-hour wait for a GPU, WeKnora used up each review's few retries and
++dropped the work, recording it only in its own task_dead_letters table, while still counting
++each review as done; the pipeline believed it. Rowan: "calls simply can not be ignored if
++they were attempted, the pipeline needs to retry them until all calls are completed".
++
++Two fixes work together. Our WeKnora build no longer drops work while the model is
++unavailable (server/weknora-app/narratrace.patch, with the gateway's "model unavailable"
++answer). And before a build is marked built, check_wiki asks this module what is missing:
++
++- a review WeKnora failed (parse_status "failed");
++- a review with no summary page in the saved wiki (WeKnora writes one per review, so none
++  means its wiki step never finished);
++- work WeKnora gave up on for a review (its task_dead_letters, since the review last ran:
++  the wiki step, knowledge-graph chunks, the summary...).
++
++Each such review is run again in WeKnora (POST /knowledge/{id}/reparse, which redoes its
++chunks, knowledge graph and wiki pages), recorded in wiki.repairs, and the build keeps
++building. A review still missing work after MAX_RERUNS re-runs fails the build, saying
++which reviews and why, rather than counting it built.
++
++Reading task_dead_letters needs the pipeline's database login to read two tables of
++WeKnora's database (postgres/weknora-init.sh grants it). If it can't, the other two checks
++still run and the result says the third couldn't.
++"""
++
++from __future__ import annotations
++
++import json
++from datetime import timezone
++
++MAX_RERUNS = 3  # times one review is run again before the build fails instead
++
++
++def weknora_db():
++    """A read-only look at WeKnora's own database (same server, database "weknora"), with the
++    pipeline's login. None if it can't be reached."""
++    import psycopg
++    from psycopg.conninfo import make_conninfo
++
++    from ..settings import database_url
++
++    try:
++        return psycopg.connect(make_conninfo(database_url(), dbname="weknora"), autocommit=True)
++    except Exception as error:  # noqa: BLE001 - the caller says the check couldn't run
++        print(f"Can't read WeKnora's records of dropped work: {error}", flush=True)
++        return None
++
++
++def dead_letters(wconn, kb_id: str, knowledge_ids: list[str]) -> list[dict]:
++    """WeKnora's record of work it gave up on, for this knowledge base or its reviews."""
++    rows = wconn.execute(
++        "SELECT task_type, related_id, scope_id, left(last_error, 300), fail_count, failed_at"
++        " FROM task_dead_letters"
++        " WHERE scope_id = %s OR related_id = ANY(%s) ORDER BY failed_at",
++        (kb_id, knowledge_ids),
++    ).fetchall()
++    keys = ("task_type", "knowledge_id", "scope_id", "error", "attempts", "failed_at")
++    return [dict(zip(keys, r)) for r in rows]
++
++
++def find_gaps(conn, instance_id: str, kb_id: str, wconn=None) -> dict:
++    """What the build is missing, per review: {"reviews": [{doc_id, knowledge_id, reasons,
++    reruns}], "elsewhere": [work given up on that names no review of this build],
++    "dead_letters_checked": bool}. Reads the saved copy of the wiki (save_wiki), so run it
++    after a check has saved the pages."""
++    docs = conn.execute(
++        """
++        SELECT d.doc_id, min(d.knowledge_id), bool_or(d.parse_status = 'failed'),
++               max(d.error_message), min(i.created_at),
++               EXISTS (SELECT 1 FROM wiki.page_sources s JOIN wiki.pages p USING (instance_id, slug)
++                       WHERE s.instance_id = d.instance_id AND s.doc_id = d.doc_id
++                         AND p.page_type = 'summary'),
++               (SELECT max(r.at) FROM wiki.repairs r
++                WHERE r.instance_id = d.instance_id AND r.doc_id = d.doc_id),
++               (SELECT count(*) FROM wiki.repairs r
++                WHERE r.instance_id = d.instance_id AND r.doc_id = d.doc_id)
++        FROM wiki.documents d JOIN wiki.instances i USING (instance_id)
++        WHERE d.instance_id = %s GROUP BY d.instance_id, d.doc_id ORDER BY d.doc_id
++        """,
++        (instance_id,),
++    ).fetchall()
++    by_knowledge = {}
++    gaps: dict[str, dict] = {}
++
++    def gap(doc_id, knowledge_id, reruns, reason):
++        entry = gaps.setdefault(
++            doc_id,
++            {"doc_id": doc_id, "knowledge_id": knowledge_id, "reasons": [], "reruns": reruns},
++        )
++        if reason not in entry["reasons"]:
++            entry["reasons"].append(reason)
++
++    for doc_id, knowledge_id, failed, error, created, has_summary, rerun_at, reruns in docs:
++        since = rerun_at or created
++        by_knowledge[knowledge_id] = (doc_id, since, reruns)
++        if not knowledge_id:
++            gap(doc_id, None, reruns, "never uploaded to WeKnora")
++            continue
++        if failed:
++            gap(doc_id, knowledge_id, reruns, f"failed in WeKnora: {(error or '?')[:200]}")
++        if not has_summary:
++            gap(doc_id, knowledge_id, reruns, "no summary page in the wiki")
++
++    elsewhere = []
++    checked = wconn is not None
++    if checked:
++        try:
++            letters = dead_letters(wconn, kb_id, [k for k in by_knowledge if k])
++        except Exception as error:  # noqa: BLE001 - e.g. the grant isn't there yet
++            print(f"Can't read WeKnora's records of dropped work: {error}", flush=True)
++            letters, checked = [], False
++        for letter in letters:
++            found = by_knowledge.get(letter["knowledge_id"])
++            if found is None:
++                elsewhere.append({k: str(v) for k, v in letter.items()})
++                continue
++            doc_id, since, reruns = found
++            failed_at = letter["failed_at"]
++            if failed_at is not None and failed_at.tzinfo is None:
++                failed_at = failed_at.replace(tzinfo=timezone.utc)  # WeKnora writes UTC
++            if since is not None and failed_at is not None and failed_at < since:
++                continue  # before the review last ran: that work was done again
++            gap(
++                doc_id,
++                letter["knowledge_id"],
++                reruns,
++                f"WeKnora gave up on {letter['task_type']}: {(letter['error'] or '?')[:160]}",
++            )
++    return {
++        "reviews": sorted(gaps.values(), key=lambda g: g["doc_id"]),
++        "elsewhere": elsewhere,
++        "dead_letters_checked": checked,
++    }
++
++
++def rerun(conn, wk, instance_id: str, reviews: list[dict]) -> int:
++    """Runs each review again in WeKnora and records it in wiki.repairs. Returns the round."""
++    (last,) = conn.execute(
++        "SELECT coalesce(max(round), 0) FROM wiki.repairs WHERE instance_id = %s",
++        (instance_id,),
++    ).fetchone()
++    round_ = last + 1
++    for review in reviews:
++        if not review["knowledge_id"]:
++            continue
++        wk.reparse(review["knowledge_id"])
++        conn.execute(
++            "INSERT INTO wiki.repairs (instance_id, round, doc_id, knowledge_id, reasons)"
++            " VALUES (%s, %s, %s, %s, %s) ON CONFLICT DO NOTHING",
++            (
++                instance_id,
++                round_,
++                review["doc_id"],
++                review["knowledge_id"],
++                json.dumps(review["reasons"]),
++            ),
++        )
++        conn.execute(
++            "UPDATE wiki.documents SET parse_status = 'pending', error_message = NULL"
++            " WHERE instance_id = %s AND doc_id = %s",
++            (instance_id, review["doc_id"]),
++        )
++    return round_
++
++
++_OPEN = object()  # settle's default: open the WeKnora database itself
++
++
++def settle(
++    conn, wk, instance_id: str, kb_id: str, max_reruns: int = MAX_RERUNS, wconn=_OPEN
++) -> dict:
++    """What check_wiki does once WeKnora is quiet: {"complete": True} when nothing is missing;
++    else re-runs what it can ({"complete": False, "rerun": [...], "round": n}), or, for a
++    review already run again max_reruns times, {"complete": False, "gave_up": [...]}: the
++    build must then fail, naming them. wconn: WeKnora's database (default: opened here;
++    None: don't read it)."""
++    opened = wconn is _OPEN
++    if opened:
++        wconn = weknora_db()
++    try:
++        gaps = find_gaps(conn, instance_id, kb_id, wconn)
++    finally:
++        if opened and wconn is not None:
++            wconn.close()
++    reviews = gaps["reviews"]
++    result = {
++        "dead_letters_checked": gaps["dead_letters_checked"],
++        "elsewhere": gaps["elsewhere"][:20],
++    }
++    if not reviews:
++        return {**result, "complete": True}
++    stuck = [r for r in reviews if r["reruns"] >= max_reruns or not r["knowledge_id"]]
++    if stuck:
++        return {**result, "complete": False, "gave_up": stuck, "missing": reviews}
++    round_ = rerun(conn, wk, instance_id, reviews)
++    return {**result, "complete": False, "rerun": reviews, "round": round_}
++
++
++def describe(reviews: list[dict], limit: int = 5) -> str:
++    """'Maria - Norfolk ... (no summary page in the wiki); ...' for a status note."""
++    shown = [f"{r['doc_id']} ({'; '.join(r['reasons'])[:200]})" for r in reviews[:limit]]
++    more = f"; and {len(reviews) - limit} more" if len(reviews) > limit else ""
++    return "; ".join(shown) + more
+diff --git a/f/dhr/O2/pipeline.flow/flow.yaml b/f/dhr/O2/pipeline.flow/flow.yaml
+index 8731f60..e78b755 100644
+--- a/f/dhr/O2/pipeline.flow/flow.yaml
++++ b/f/dhr/O2/pipeline.flow/flow.yaml
+@@ -179,8 +179,9 @@ value:
+             expr: flow_input.template_guidance
+         path: f/dhr/O2/create_wiki/create_wiki
+     - id: wait_for_wiki
+-      summary: Check every few minutes until WeKnora has finished, saving the wiki
+-        each time
++      summary: Check every few minutes until WeKnora has finished and nothing is
++        missing (a review missing work is run again), saving the wiki each time
++        (at most 7 days)
+       value:
+         type: whileloopflow
+         modules:
+@@ -198,6 +199,9 @@ value:
+                 quiet_needed:
+                   type: static
+                   value: 2
++                max_reruns:
++                  type: static
++                  value: 3
+               path: f/dhr/O2/check_wiki/check_wiki
+             retry:
+               constant:
+@@ -212,7 +216,7 @@ value:
+             timeout:
+               type: static
+               value: 1800
+-        max_duration_secs: 259200
++        max_duration_secs: 604800
+         skip_failures: false
+     - id: to_neo4j
+       summary: Copy the wiki and its knowledge graph into the analysis graph (Neo4j
+@@ -268,7 +272,9 @@ value:
+       color: green
+       end_id: wait_for_wiki
+       note: A fresh WeKnora knowledge base per run; the wiki is copied into the
+-        database at every check.
++        database at every check. While the model waits for a GPU, WeKnora keeps its
++        work and tries again later; before the build counts as built, any review
++        still missing work is run again (f/dhr/O2/completeness.py).
+       start_id: create_wiki
+     - summary: Copy and report
+       color: gray
+@@ -434,10 +440,10 @@ schema:
+         - chosen
+     start_model:
+       type: boolean
+-      description: "Submit the model job on your Blythe account first (leave on unless
++      description: 'Submit the model job on your Blythe account first (leave on unless
+         it is already running). Either way the flow waits until the model
+         answers, checking every check_every_minutes; SLURM may keep the job
+-        queued for days."
++        queued for days.'
+       default: true
+     template_guidance:
+       type: string
+diff --git a/f/dhr/O2/pipeline.flow/report_the_finished_build.inline_script.ts b/f/dhr/O2/pipeline.flow/report_the_finished_build.inline_script.ts
+index 85c1361..40f091d 100644
+--- a/f/dhr/O2/pipeline.flow/report_the_finished_build.inline_script.ts
++++ b/f/dhr/O2/pipeline.flow/report_the_finished_build.inline_script.ts
+@@ -11,6 +11,15 @@ export async function main(created: any, checks: any[], neo4j: any) {
+     pages_by_type: last.pages_by_type,
+     saved: last.saved,
+     checks: checks.length,
++    // Reviews run again because WeKnora had dropped some of their work (4 Dec 2026), and
++    // the final completeness check: complete, or the reviews still missing work.
++    reruns: checks
++      .filter((c) => c?.completeness?.rerun)
++      .map((c) => ({
++        round: c.completeness.round,
++        reviews: c.completeness.rerun.map((r: any) => r.doc_id),
++      })),
++    completeness: last.completeness ?? null,
+     // The to_neo4j step: its copy's counts, or the error if the copy failed (the build is fine).
+     analysis_graph:
+       neo4j?.copied?.[0] ?? (neo4j?.error ? { failed: neo4j.error.message ?? neo4j.error } : null),
+diff --git a/f/dhr/O2/repair.flow/flow.yaml b/f/dhr/O2/repair.flow/flow.yaml
+new file mode 100644
+index 0000000..f1ef749
+--- /dev/null
++++ b/f/dhr/O2/repair.flow/flow.yaml
+@@ -0,0 +1,131 @@
++summary: 'O2: repair a wiki build that finished with work missing'
++description: "Finishes, in place, a wiki build that was counted as built while
++  WeKnora had dropped some of its work (4 Dec 2026: before then, a long wait for
++  a GPU could make WeKnora give up on reviews' wiki pages and knowledge-graph
++  chunks). Finds each review missing work (WeKnora failed it, it has no summary
++  page, or WeKnora gave up on some of its work), runs it again in WeKnora, then
++  checks every few minutes like a new build, running a review again if it is
++  still missing work (at most max_reruns times), until nothing is missing. Then
++  copies the build into the analysis graph again. Only the build's creator can
++  run it. A build with nothing missing is left as it is. New builds do all this
++  themselves (f/dhr/O2/pipeline)."
++value:
++  modules:
++    - id: find_and_rerun
++      summary: Find the reviews missing work and run them again in WeKnora
++      value:
++        type: script
++        input_transforms:
++          instance_id:
++            type: javascript
++            expr: flow_input.instance_id
++          max_reruns:
++            type: javascript
++            expr: flow_input.max_reruns ?? 3
++        path: f/dhr/O2/repair_wiki/repair_wiki
++      stop_after_if:
++        expr: result.nothing_to_do === true
++        skip_if_stopped: false
++      timeout:
++        type: static
++        value: 900
++    - id: start_model
++      summary: Submit the model job on your Blythe account (returns at once)
++      value:
++        type: script
++        input_transforms:
++          model:
++            type: javascript
++            expr: results.find_and_rerun.model
++        path: f/dhr/O2/start_model/start_model
++      continue_on_error: true
++      timeout:
++        type: static
++        value: 300
++    - id: wait_for_wiki
++      summary: Check every few minutes until nothing is missing, saving the wiki each
++        time
++      value:
++        type: whileloopflow
++        modules:
++          - id: check_wiki
++            summary: Check the build, save the wiki so far, and run again any review
++              still missing work
++            value:
++              type: script
++              input_transforms:
++                instance_id:
++                  type: javascript
++                  expr: flow_input.instance_id
++                quiet_before:
++                  type: javascript
++                  expr: results.check_wiki?.quiet ?? 0
++                quiet_needed:
++                  type: static
++                  value: 2
++                max_reruns:
++                  type: javascript
++                  expr: flow_input.max_reruns ?? 3
++              path: f/dhr/O2/check_wiki/check_wiki
++            retry:
++              constant:
++                attempts: 2
++                seconds: 60
++            sleep:
++              type: javascript
++              expr: (flow_input.check_every_minutes || 5) * 60
++            stop_after_if:
++              expr: result.done === true
++              skip_if_stopped: false
++            timeout:
++              type: static
++              value: 1800
++        max_duration_secs: 604800
++        skip_failures: false
++    - id: to_neo4j
++      summary: Copy the repaired wiki and its knowledge graph into the analysis graph
++        again; a failure here leaves the build as it is
++      value:
++        type: script
++        input_transforms:
++          instance_id:
++            type: javascript
++            expr: flow_input.instance_id
++          all_builds:
++            type: static
++            value: false
++          remove:
++            type: static
++            value: false
++        path: f/dhr/O2/to_neo4j/to_neo4j
++      continue_on_error: true
++      retry:
++        constant:
++          attempts: 1
++          seconds: 60
++      timeout:
++        type: static
++        value: 1800
++schema:
++  $schema: https://json-schema.org/draft/2020-12/schema
++  type: object
++  order:
++    - instance_id
++    - max_reruns
++    - check_every_minutes
++  properties:
++    instance_id:
++      type: string
++      description: The build to repair, as the O2 app shows it (wiki-...). You must
++        have made it.
++    max_reruns:
++      type: integer
++      description: Times one review may be run again (earlier re-runs count) before
++        the build fails instead, naming it.
++      default: 3
++    check_every_minutes:
++      type: integer
++      description: Minutes between checks.
++      default: 5
++  required:
++    - instance_id
+diff --git a/f/dhr/O2/repair_wiki/repair_wiki.py b/f/dhr/O2/repair_wiki/repair_wiki.py
+new file mode 100644
+index 0000000..d7974b2
+--- /dev/null
++++ b/f/dhr/O2/repair_wiki/repair_wiki.py
+@@ -0,0 +1,95 @@
++# /// script
++# requires-python = ">=3.12,<3.13"
++# dependencies = [
++#     "httpx==0.28.1",
++#     "psycopg[binary]==3.3.9",
++#     "wmill==1.875.0",
++# ]
++# ///
++"""O2: finish a wiki build that was counted as built with work missing (step 1 of f/dhr/O2/repair).
++
++Fix (4 Dec 2026, Rowan: "calls simply can not be ignored if they were attempted"). Problem:
++builds finished before then could be marked built although WeKnora had dropped work while the
++model waited for a GPU (the DHRC-100 build: 31 of 100 reviews with no wiki page, only 33
++summary pages, knowledge-graph chunks missing). Why: WeKnora gave up after a few retries and
++still counted the reviews done; the pipeline believed it. Solution: new builds check before
++they finish (f/dhr/O2/check_wiki, f/dhr/O2/completeness.py). This repairs an older build in
++place, without building it again: it finds the reviews missing work (WeKnora failed them, no
++summary page, or work WeKnora gave up on), runs each again in WeKnora, and sets the build
++back to "building". The flow f/dhr/O2/repair then checks it every few minutes like a new
++build (running a review again if it is still missing work) until nothing is missing, and
++copies it into the analysis graph again.
++
++Only the build's creator may repair it: the re-runs call the model through their own WeKnora
++entry, which is switched to the build's model and stamped with the build, so the calls are
++recorded against it (f/dhr/weknora.py model_entry). Like a new build, it waits while another
++build of theirs is running (one at a time). A build with nothing missing is left as it is.
++"""
++
++from __future__ import annotations
++
++from ...db import apply_migrations, connect
++from ...llm import model_info
++from ...weknora import WeKnora
++from ..completeness import describe, settle
++from ..wiki_store import builds_in_use, entry_lock, get_instance, release_build, runner, set_status
++
++
++def main(instance_id: str, max_reruns: int = 3):
++    """instance_id: the build, as the O2 app shows it (wiki-...). max_reruns: times one review
++    may be run again before the build fails instead (counting earlier re-runs)."""
++    wk = WeKnora()
++    with connect() as conn:
++        apply_migrations(conn)
++        build = get_instance(conn, instance_id)
++        if build["created_by"] != runner():
++            raise ValueError(
++                f"{instance_id} was made by {build['created_by']}: only they can repair it"
++                " (the re-runs call the model through their own WeKnora entry)."
++            )
++        if build["status"] not in ("built", "failed"):
++            raise ValueError(
++                f"{instance_id} is {build['status']}: its own flow is still checking it and"
++                " runs any review that is missing work again before it finishes."
++            )
++        if not build["kb_id"]:
++            raise ValueError(f"{instance_id} has no WeKnora knowledge base: build it again.")
++        # The entry the knowledge base calls the model through: switched to this build's model
++        # and stamped with it, unless another build of theirs is running (one at a time).
++        with conn.transaction():
++            entry_lock(conn, runner())
++            entry = wk.model_entry(
++                model_info(build["model"]),
++                user=runner(),
++                in_use=lambda entry_id: builds_in_use(conn, runner(), entry_id),
++                build=instance_id,
++            )
++            set_status(conn, instance_id, "building", "Repairing: finding the missing work")
++        settled = settle(conn, wk, instance_id, build["kb_id"], max_reruns)
++        if settled["complete"]:
++            set_status(conn, instance_id, "built", None, finished=True)
++            release_build(wk, build)
++            print("Nothing is missing: the build is left as it was.", flush=True)
++            return {"instance_id": instance_id, "nothing_to_do": True, **settled}
++        if "rerun" in settled:
++            again = settled["rerun"]
++            note = f"Running {len(again)} review(s) again (round {settled['round']}): {describe(again, 3)}"
++            set_status(conn, instance_id, "building", note)
++            print(f"{note}\n\nAll of them: {describe(again, len(again))}", flush=True)
++            return {
++                "instance_id": instance_id,
++                "nothing_to_do": False,
++                "model": build["model"],
++                "entry": entry.get("id"),
++                "round": settled["round"],
++                "rerun": [r["doc_id"] for r in again],
++                "reasons": {r["doc_id"]: r["reasons"] for r in again},
++                "dead_letters_checked": settled["dead_letters_checked"],
++            }
++        stuck = settled["gave_up"]
++        note = f"{len(stuck)} review(s) still missing work after {max_reruns} re-run(s): {describe(stuck)}"
++        set_status(conn, instance_id, "failed", note[:2000], finished=True)
++        release_build(wk, build)
++        raise RuntimeError(
++            f"{note}. Raise max_reruns to try again, or look at why in WeKnora's logs."
++        )
+diff --git a/f/dhr/O2/wiki_store.py b/f/dhr/O2/wiki_store.py
+index 64f8d96..f491709 100644
+--- a/f/dhr/O2/wiki_store.py
++++ b/f/dhr/O2/wiki_store.py
+@@ -62,8 +62,8 @@ def save_calls(conn, instance_id: str, calls: list[dict], matched: str = "tag")
+     for c in calls:
+         row = conn.execute(
+             "INSERT INTO wiki.model_calls (instance_id, call_id, at, model, purpose, status,"
+-            " error, seconds, prompt_tokens, completion_tokens, run_id, matched)"
+-            " VALUES (%s, %s, to_timestamp(%s), %s, %s, %s, %s, %s, %s, %s, %s, %s)"
++            " error, seconds, prompt_tokens, completion_tokens, run_id, matched, prompt)"
++            " VALUES (%s, %s, to_timestamp(%s), %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
+             " ON CONFLICT DO NOTHING RETURNING 1",
+             (
+                 instance_id,
+@@ -78,21 +78,40 @@ def save_calls(conn, instance_id: str, calls: list[dict], matched: str = "tag")
+                 int(c.get("completion_tokens") or 0),
+                 c.get("run_id"),
+                 matched,
++                c.get("prompt"),
+             ),
+         ).fetchone()
+         new += bool(row)
+     return new
+ 
+ 
++# Per call: answered later means a call not answered (the model was unavailable, say) whose
++# prompt was sent again and answered (4 Dec 2026: WeKnora sends such calls again until they
++# are). Calls recorded before then have no prompt fingerprint, so each unanswered one counts
++# as never answered.
++CALLS_SQL = """
++WITH calls AS (
++    SELECT c.*, (c.status <> 'ok') AS unanswered,
++           (c.status <> 'ok' AND c.prompt IS NOT NULL AND EXISTS (
++                SELECT 1 FROM wiki.model_calls a
++                WHERE a.instance_id = c.instance_id AND a.prompt = c.prompt
++                  AND a.status = 'ok')) AS answered_later
++    FROM wiki.model_calls c WHERE c.instance_id = %s
++)
++SELECT coalesce(purpose, 'unknown'), count(*), count(*) FILTER (WHERE unanswered),
++       sum(prompt_tokens), sum(completion_tokens), round(sum(seconds)::numeric, 1),
++       min(at), max(at),
++       count(*) FILTER (WHERE unanswered AND NOT answered_later),
++       count(DISTINCT coalesce(prompt, call_id)) FILTER (WHERE unanswered AND NOT answered_later)
++FROM calls GROUP BY 1 ORDER BY 2 DESC
++"""
++
++
+ def calls_summary(conn, instance_id: str) -> dict:
+-    """A build's model calls in short: totals, and per wiki step."""
+-    rows = conn.execute(
+-        "SELECT coalesce(purpose, 'unknown'), count(*),"
+-        " count(*) FILTER (WHERE status <> 'ok'), sum(prompt_tokens), sum(completion_tokens),"
+-        " round(sum(seconds)::numeric, 1), min(at), max(at)"
+-        " FROM wiki.model_calls WHERE instance_id = %s GROUP BY 1 ORDER BY 2 DESC",
+-        (instance_id,),
+-    ).fetchall()
++    """A build's model calls in short: totals, and per wiki step. failed: calls not answered
++    when made; never_answered: of those, the ones whose prompt was never answered later
++    either (distinct prompts), which is the work actually missing."""
++    rows = conn.execute(CALLS_SQL, (instance_id,)).fetchall()
+     steps = [
+         {
+             "purpose": r[0],
+@@ -101,6 +120,7 @@ def calls_summary(conn, instance_id: str) -> dict:
+             "prompt_tokens": int(r[3] or 0),
+             "completion_tokens": int(r[4] or 0),
+             "seconds": float(r[5] or 0),
++            "never_answered": int(r[9] or 0),
+         }
+         for r in rows
+     ]
+@@ -109,6 +129,7 @@ def calls_summary(conn, instance_id: str) -> dict:
+     return {
+         "calls": sum(s["calls"] for s in steps),
+         "failed": sum(s["failed"] for s in steps),
++        "never_answered": sum(s["never_answered"] for s in steps),
+         "prompt_tokens": sum(s["prompt_tokens"] for s in steps),
+         "completion_tokens": sum(s["completion_tokens"] for s in steps),
+         "first": first.isoformat() if first else None,
+diff --git a/f/dhr/migrations.py b/f/dhr/migrations.py
+index be56fb9..7dba2f0 100644
+--- a/f/dhr/migrations.py
++++ b/f/dhr/migrations.py
+@@ -1377,6 +1377,36 @@ BEGIN
+         GRANT SELECT ON wiki.model_calls TO wiki_agent;
+     END IF;
+ END $$;
++""",
++    ),
++    (
++        "019_wiki_repairs",
++        """
++-- O2: no build counts as finished with work missing (4 Dec 2026). When WeKnora gave up on a
++-- review's wiki or knowledge-graph work, or a review has no summary page, check_wiki runs
++-- the review again in WeKnora (f/dhr/O2/completeness.py); one row per review per re-run.
++CREATE TABLE wiki.repairs (
++    instance_id   text NOT NULL REFERENCES wiki.instances ON DELETE CASCADE,
++    round         integer NOT NULL,                -- 1 for the first re-run of the build
++    doc_id        text NOT NULL,
++    knowledge_id  text,
++    reasons       jsonb NOT NULL DEFAULT '[]',     -- why it was run again, in words
++    at            timestamptz NOT NULL DEFAULT now(),
++    PRIMARY KEY (instance_id, round, doc_id)
++);
++
++-- A fingerprint of each call's prompt (the gateway's, never the prompt itself): a call sent
++-- again after "model unavailable" has the same one, so a build can tell a call answered
++-- the second time from one never answered.
++ALTER TABLE wiki.model_calls ADD COLUMN prompt text;
++CREATE INDEX ON wiki.model_calls (instance_id, prompt);
++
++DO $$
++BEGIN
++    IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'wiki_agent') THEN
++        GRANT SELECT ON wiki.repairs TO wiki_agent;
++    END IF;
++END $$;
+ """,
+     ),
+ ]
+diff --git a/f/dhr/weknora.py b/f/dhr/weknora.py
+index a0cd581..895a917 100644
+--- a/f/dhr/weknora.py
++++ b/f/dhr/weknora.py
+@@ -493,6 +493,12 @@ class WeKnora:
+                 return found
+             page += 1
+ 
++    def reparse(self, knowledge_id: str) -> dict:
++        """Runs one uploaded document through WeKnora again: its chunks, knowledge graph and
++        wiki pages are redone, with the knowledge base's own settings (f/dhr/O2/completeness.py
++        uses it for a review whose work WeKnora dropped)."""
++        return _data(self.request("POST", f"/knowledge/{knowledge_id}/reparse", json={}))
++
+     # --- the wiki -----------------------------------------------------------------------
+ 
+     def wiki_stats(self, kb_id: str) -> dict:
+diff --git a/gateway/README.md b/gateway/README.md
+index 75b2507..2c04453 100644
+--- a/gateway/README.md
++++ b/gateway/README.md
+@@ -63,9 +63,24 @@ penalties, images, and forcing a particular tool. `GET /v1/models` names the mod
+ `GET /calls` your calls one by one (`?build=<instance_id>`, `?model=`, `?since=`/`?until=` in
+ Unix seconds), each with its wiki build (the `X-NarraTrace-Build` header, which WeKnora
+ sends from your model entry while a build runs), its step (`gateway/purposes.py`, or the
+-`X-NarraTrace-Purpose` header our own code sends), outcome (ok, error, timeout), tokens,
+-seconds and Blythe job. Every call is recorded in the gateway's `usage.jsonl`, failed ones
+-too (since 29 Nov 2026), but never its prompt or answer.
++`X-NarraTrace-Purpose` header our own code sends), outcome (ok, error, timeout,
++unavailable), tokens, seconds, Blythe job and a fingerprint of its prompt (`prompt`, since
++4 Dec 2026: the same call sent again has the same one). Every call is recorded in the
++gateway's `usage.jsonl`, failed ones too (since 29 Nov 2026), but never its prompt or answer.
++
++### WeKnora's calls are never given up (4 Dec 2026)
++
++Calls made with a gateway key (WeKnora's) don't wait an hour. If no model job is running
++for `unavailable_seconds` (90) while a call waits, or it has waited `patient_seconds` (20
++minutes) in all, or the job on Blythe fails, the gateway answers **503** with the code
++`narratrace_model_unavailable` and `Retry-After: 60`. Our WeKnora build
++(`server/weknora-app`) then sends the call again later without using up a retry, for as long
++as it takes, so no work is dropped while a GPU is awaited. Those calls are shared: a call
++sent again while the first is still with the job, or within 3 hours of its answer, gets that
++answer instead of a second place in the job's queue, so the GPU never does the same work
++twice. Calls made with a Windmill token (our own scripts) are never shared and still wait
++up to `timeout_seconds` (an hour), as before. All these are settings (`GATEWAY_<NAME>` in
++`.env`).
+ 
+ ## What to expect
+ 
+diff --git a/gateway/app.py b/gateway/app.py
+index ca61f62..9f2329d 100644
+--- a/gateway/app.py
++++ b/gateway/app.py
+@@ -49,7 +49,12 @@ from .keys import PREFIX as KEY_PREFIX
+ from .keys import Keys
+ from .openai_format import RequestError, to_completion, to_prompt
+ from .purposes import purpose as call_purpose
+-from .sessions import MODELS, RETIRED, GatewayError, Session, Settings, describe
++from .sessions import MODELS, RETIRED, GatewayError, Session, Settings, describe, prompt_key
++
++# In the body of a 503 telling WeKnora the model is unavailable (4 Dec 2026). Our WeKnora build
++# looks for it (server/weknora-app/narratrace.patch, IsModelUnavailable) and then tries the
++# call again later without using up a retry, so no work is dropped while a GPU is awaited.
++MODEL_UNAVAILABLE = "narratrace_model_unavailable"
+ 
+ 
+ def error(status: int, message: str, kind: str, code: str | None = None) -> JSONResponse:
+@@ -59,6 +64,20 @@ def error(status: int, message: str, kind: str, code: str | None = None) -> JSON
+     )
+ 
+ 
++def model_unavailable(reason: str, retry_after: int = 60) -> JSONResponse:
++    """A 503 saying the call couldn't be answered because the model wasn't available (no GPU
++    yet, the job ended, Blythe unreachable): try again later; nothing about the call was
++    wrong."""
++    reply = error(
++        503,
++        f"The model is unavailable ({MODEL_UNAVAILABLE}): {reason}. Send the call again later.",
++        "server",
++        MODEL_UNAVAILABLE,
++    )
++    reply.headers["Retry-After"] = str(retry_after)
++    return reply
++
++
+ class Windmill:
+     """Asks Windmill who a token belongs to, and reads their variables with it."""
+ 
+@@ -369,8 +388,10 @@ def create_app(gateway: Gateway | None = None) -> FastAPI:
+     ):
+         """Your own calls, oldest first: at (Unix time), id, model, build (the wiki build that
+         made it: the X-NarraTrace-Build header), purpose (gateway/purposes.py), status (ok,
+-        error, timeout), error, seconds, prompt_tokens, completion_tokens, run_id (the job on
+-        Blythe). Filter by build, model or time (since/until, Unix seconds); limit = newest N."""
++        error, timeout, or unavailable: WeKnora was told to send it again later), error,
++        seconds, prompt_tokens, completion_tokens, run_id (the job on Blythe), prompt (a
++        fingerprint: the same call sent again has the same one; 4 Dec 2026 on). Filter by
++        build, model or time (since/until, Unix seconds); limit = newest N."""
+         user, _, problem = caller(request)
+         if problem:
+             return problem
+@@ -424,21 +445,55 @@ def create_app(gateway: Gateway | None = None) -> FastAPI:
+                 }
+             )
+ 
+-        future = gateway.session(user, token, key).submit(prompt)
+-        try:
+-            result = await asyncio.wait_for(
+-                asyncio.wrap_future(future), timeout=gateway.settings.timeout_seconds
+-            )
+-        except asyncio.TimeoutError:
++        # WeKnora calls with a gateway key. Its calls are shared (sent again, they get the
++        # first one's answer) and, rather than waiting up to an hour, it hears "model
++        # unavailable" when no job is running, so it can try again later without giving the
++        # work up (4 Dec 2026; sessions.py and server/weknora-app/narratrace.patch).
++        weknora = token.startswith(KEY_PREFIX)
++        settings = gateway.settings
++        session = gateway.session(user, token, key)
++        call["prompt"] = prompt_key(prompt)
++        future = session.submit(prompt, share=weknora)
++        waiting = asyncio.wrap_future(future)
++        limit = settings.patient_seconds if weknora else settings.timeout_seconds
++        step = max(0.01, min(1.0, settings.unavailable_seconds / 4, limit / 4))
++        not_running_since: float | None = None
++        unavailable: str | None = None
++        while True:
++            # asyncio.wait never cancels what it waits for: a shared call carries on.
++            done, _ = await asyncio.wait({waiting}, timeout=step)
++            if done:
++                break
++            now = time.monotonic()
++            if now - started >= limit:
++                unavailable = "no answer in time (waiting for a GPU?)"
++                break
++            if weknora:
++                if session.running():
++                    not_running_since = None
++                elif not_running_since is None:
++                    not_running_since = now
++                elif now - not_running_since >= settings.unavailable_seconds:
++                    unavailable = "no model job running yet (waiting for a GPU)"
++                    break
++        if unavailable is not None:
++            if weknora:
++                finish("unavailable", unavailable)
++                return model_unavailable(unavailable)
+             future.cancel()
+-            finish("timeout", "no answer in time (waiting for a GPU?)")
++            finish("timeout", unavailable)
+             return error(
+                 504, "No answer in time: the model may still be waiting for a GPU.", "timeout"
+             )
++        try:
++            result = waiting.result()
+         except RequestError as problem:
+             finish("error", str(problem))
+             return error(400, str(problem), "invalid_request_error")
+         except (GatewayError, BlytheError) as problem:
++            if weknora:  # Blythe or the job failed, not the call: try it again later
++                finish("unavailable", str(problem))
++                return model_unavailable(str(problem)[:300])
+             finish("error", str(problem))
+             return error(502, str(problem), "server")
+         if result.get("error"):
+diff --git a/gateway/sessions.py b/gateway/sessions.py
+index 880d943..4e234a5 100644
+--- a/gateway/sessions.py
++++ b/gateway/sessions.py
+@@ -10,6 +10,13 @@ The job is started when the first call arrives and stops by itself after idle_mi
+ nothing to do. If it has stopped or failed while calls were waiting (the time limit, a
+ cancelled job), the calls are sent again to a new job. A job that fails to start twice in a
+ row fails the calls waiting for it, with the job's own error.
++
++WeKnora's calls are shared (4 Dec 2026, "work waiting for the model is never given up"): when
++the model is unavailable the gateway tells WeKnora so (app.py, MODEL_UNAVAILABLE) and WeKnora
++sends the same call again later. A call sent again while the first is still waiting here, or
++answered meanwhile, gets that call's answer rather than a second place in the job's queue,
++so hours of resending never make the GPU do the same work twice. Other callers' calls are
++never shared (someone may ask the same thing twice on purpose).
+ """
+ 
+ from __future__ import annotations
+@@ -17,6 +24,7 @@ from __future__ import annotations
+ import concurrent.futures
+ import dataclasses
+ import gzip
++import hashlib
+ import json
+ import secrets
+ import threading
+@@ -99,6 +107,13 @@ class Settings:
+     slurm_check_seconds: float = 120  # how often to ask SLURM whether the job is still there
+     login_idle_seconds: float = 1800  # close the Blythe login after this long unused
+     timeout_seconds: float = 3600  # a call waits this long at most (a cold start queues)
++    # WeKnora's calls (made with a gateway key) instead hear "model unavailable" after
++    # unavailable_seconds with no job running, or patient_seconds in all, well inside
++    # WeKnora's own 30-minute task limit, and are sent again by WeKnora (4 Dec 2026).
++    unavailable_seconds: float = 90
++    patient_seconds: float = 1200
++    answer_cache_seconds: float = 3 * 3600  # how long a shared call's answer is kept
++    answer_cache_size: int = 5000  # answers can be long: this bounds the memory used
+     max_failed_starts: int = 2
+     max_errors: int = 3  # Blythe errors in a row before waiting calls are failed
+ 
+@@ -156,6 +171,14 @@ class Call:
+     future: concurrent.futures.Future
+ 
+ 
++def prompt_key(prompt: dict) -> str:
++    """A short fingerprint of a prompt: the same call sent again has the same key. Recorded
++    with each call (never the prompt itself), so a build can tell a call sent again and
++    answered from one never answered."""
++    text = json.dumps(prompt, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
++    return hashlib.sha256(text.encode()).hexdigest()[:24]
++
++
+ def stamp() -> str:
+     return datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+ 
+@@ -189,13 +212,31 @@ class Session:
+         self.refreshes: list[tuple[bool, concurrent.futures.Future]] = []  # (start?, reply)
+         self.slurm: dict = {}  # what SLURM last said about the job (state, reason)
+         self.last_failure: str | None = None  # why the last job failed, if it did
++        self.shared: dict[str, Call] = {}  # prompt key -> a shared call still waiting
++        self.answers: dict[str, tuple[float, dict]] = {}  # prompt key -> (when, answer)
+ 
+     # --- what the web app calls
+ 
+-    def submit(self, prompt: dict) -> concurrent.futures.Future:
++    def submit(self, prompt: dict, share: bool = False) -> concurrent.futures.Future:
++        """Queues a call; its future gets the job's answer. share: the same prompt sent
++        again while this one waits, or within answer_cache_seconds of its answer, gets this
++        call's answer (WeKnora's calls; see the top of this file)."""
+         future: concurrent.futures.Future = concurrent.futures.Future()
++        key = prompt_key(prompt) if share else None
+         with self.cond:
+-            self.queue.append(Call(prompt, future))
++            if key is not None:
++                kept = self.answers.get(key)
++                if kept and self.clock() - kept[0] <= self.settings.answer_cache_seconds:
++                    future.set_result(kept[1])
++                    return future
++                waiting = self.shared.get(key)
++                if waiting is not None and not waiting.future.done():
++                    self.last_used = self.clock()
++                    return waiting.future
++                call = Call(prompt, future)
++                self.shared[key] = call
++                future.add_done_callback(lambda f, key=key, call=call: self._settled(key, call))
++            self.queue.append(Call(prompt, future) if key is None else call)
+             self.last_used = self.clock()
+             if self.thread is None or not self.thread.is_alive():
+                 self.thread = threading.Thread(target=self._loop, daemon=True)
+@@ -218,6 +259,29 @@ class Session:
+             self.cond.notify()
+         return future.result(timeout=timeout)
+ 
++    def _settled(self, key: str, call: Call) -> None:
++        """A shared call has its outcome: keep a good answer for a while, forget the rest."""
++        with self.cond:
++            if self.shared.get(key) is call:
++                del self.shared[key]
++            future = call.future
++            if future.cancelled() or future.exception() is not None:
++                return
++            result = future.result()
++            if result.get("error"):
++                return
++            self.answers[key] = (self.clock(), result)
++            if len(self.answers) > self.settings.answer_cache_size:
++                cutoff = self.clock() - self.settings.answer_cache_seconds
++                self.answers = {k: v for k, v in self.answers.items() if v[0] >= cutoff}
++                while len(self.answers) > self.settings.answer_cache_size:
++                    self.answers.pop(next(iter(self.answers)))
++
++    def running(self) -> bool:
++        """Whether the job is up and taking calls (not queued in SLURM, not ended)."""
++        with self.cond:
++            return self.run_id is not None and self.state in ("waiting", "answering")
++
+     def status(self) -> dict:
+         with self.cond:
+             return {
+diff --git a/postgres/weknora-init.sh b/postgres/weknora-init.sh
+index fbaa121..e6e69b5 100644
+--- a/postgres/weknora-init.sh
++++ b/postgres/weknora-init.sh
+@@ -35,4 +35,26 @@ psql -v ON_ERROR_STOP=1 -d weknora <<-'SQL'
+ 	WHERE extname IN ('uuid-ossp', 'vector', 'pg_trgm', 'pg_search');
+ 	SQL
+ 
++# The pipelines may read one table of WeKnora's: task_dead_letters, its record of work it gave
++# up on, so that no wiki build counts as finished with work missing (f/dhr/O2/completeness.py,
++# 4 Dec 2026). Read only, and nothing else of WeKnora's. The pipeline login switches to the
++# "team" role on connecting (postgres/20-project.sh), so the grants go to team. WeKnora makes
++# the table when it first starts, after this has run: on a new server the grant is added at
++# the next start (server/update.sh).
++psql -v ON_ERROR_STOP=1 -d postgres <<-'SQL'
++	SELECT 'GRANT CONNECT ON DATABASE weknora TO team'
++	WHERE EXISTS (SELECT FROM pg_roles WHERE rolname = 'team') \gexec
++	SQL
++psql -v ON_ERROR_STOP=1 -d weknora <<-'SQL'
++	DO $$
++	BEGIN
++	    IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'team') THEN
++	        GRANT USAGE ON SCHEMA public TO team;
++	        IF to_regclass('public.task_dead_letters') IS NOT NULL THEN
++	            GRANT SELECT ON public.task_dead_letters TO team;
++	        END IF;
++	    END IF;
++	END $$;
++	SQL
++
+ echo "WeKnora database ready."
+diff --git a/server/weknora-app/README.md b/server/weknora-app/README.md
+index b027746..c66e599 100644
+--- a/server/weknora-app/README.md
++++ b/server/weknora-app/README.md
+@@ -32,10 +32,24 @@ problem, why it matters and the fix.
+    that already exists, the model was shown the 5 most similar page names
+    (`dedupCandidateTopK`). Across 100 reviews the same agency is written many ways, so it
+    is now 10.
++5. **Work waiting for the model is never given up** (4 Dec 2026). Tencent's code gives
++   each piece of model work a few retries (a knowledge-graph chunk 4 attempts, a review's
++   wiki step 6 quick tries), then drops it, records it only in its `task_dead_letters`
++   table and still counts the review as done. Our GPU can be unavailable for hours (2-3
++   Dec: 15), so the DHRC-100 build lost the wiki pages of 31 reviews and part of its
++   graph. The LLM gateway now answers WeKnora's calls with a 503 carrying
++   `narratrace_model_unavailable` when the model is unavailable (no GPU yet, the job
++   ended, Blythe unreachable). Such a failure never uses a retry: asynq is told it isn't
++   a failure (`IsFailure` in `internal/router/task.go`, `internal/router/narratrace_task.go`)
++   and tries the task again a minute later, and a wiki step goes back in the queue with its
++   count unchanged (`requeueFailedOps`, section 3 of `wiki_narratrace.go`). Other errors
++   keep Tencent's limits. `internal/types/narratrace_model_unavailable.go` recognises the
++   marker. As a second safety net the pipeline itself runs a review again if it is still
++   missing work when WeKnora goes quiet (`f/dhr/O2/completeness.py`).
+ 
+ ## Checks
+ 
+-The "WeKnora patch" job in `.github/workflows/checks.yml` applies the patch to a clean
++The "WeKnora patch" workflow (`.github/workflows/weknora.yml`) applies the patch to a clean
+ v0.9.0, builds the program and runs the wiki tests, on every pull request. The patch was
+ written without a Go 1.26 toolchain to hand, so that job is its first compile: merge only
+ once it passes.
+diff --git a/server/weknora-app/narratrace.patch b/server/weknora-app/narratrace.patch
+index d17e1a4..407c386 100644
+--- a/server/weknora-app/narratrace.patch
++++ b/server/weknora-app/narratrace.patch
+@@ -41,8 +41,22 @@ index 57f7733..107cea0 100644
+    ]
+  }`
+  
++diff --git a/internal/application/service/knowledge_process.go b/internal/application/service/knowledge_process.go
++index b675cdf..a29c8bc 100644
++--- a/internal/application/service/knowledge_process.go
+++++ b/internal/application/service/knowledge_process.go
++@@ -4502,6 +4502,9 @@ func isLikelyRateLimitError(err error) bool {
++ 	if err == nil {
++ 		return false
++ 	}
+++	if types.IsModelUnavailable(err) {
+++		return true // NarraTrace: back off the same way while the model is unavailable
+++	}
++ 	msg := strings.ToLower(err.Error())
++ 	for _, needle := range []string{"rate limit", "ratelimit", "429", "too many requests", "quota"} {
++ 		if strings.Contains(msg, needle) {
+ diff --git a/internal/application/service/wiki_ingest.go b/internal/application/service/wiki_ingest.go
+-index 9445a62..8861d62 100644
++index 9445a62..633c8c2 100644
+ --- a/internal/application/service/wiki_ingest.go
+ +++ b/internal/application/service/wiki_ingest.go
+ @@ -38,8 +38,8 @@ import (
+@@ -56,11 +70,73 @@ index 9445a62..8861d62 100644
+  
+  	// --- Phase 3: concurrent per-KB batches (standard/Redis mode) ---------
+  	//
++@@ -367,6 +367,10 @@ type WikiPendingOp struct {
++ 	// dbID is set by peekPendingList from task_pending_ops.id. Zero in
++ 	// constructions made outside the queue (e.g. legacy tests).
++ 	dbID int64 `json:"-"`
+++
+++	// modelUnavailable: this attempt failed only because the model was unavailable
+++	// (NarraTrace, wiki_narratrace.go section 3). Such a failure uses none of the retry budget.
+++	modelUnavailable bool `json:"-"`
++ }
++ 
++ // wikiIngestService handles the LLM-powered wiki generation pipeline.
++@@ -1335,6 +1339,13 @@ func (s *wikiIngestService) requeueFailedOps(ctx context.Context, payload WikiIn
++ 			// retry against.
++ 			continue
++ 		}
+++		if op.modelUnavailable {
+++			// NarraTrace (wiki_narratrace.go, section 3): keep the row with its fail_count unchanged.
+++			if err := s.releaseForModel(ctx, op); err != nil {
+++				settleErrs = append(settleErrs, err)
+++			}
+++			continue
+++		}
++ 		count, err := s.pendingRepo.IncrFailCount(ctx, op.dbID)
++ 		if err != nil {
++ 			logger.Warnf(ctx, "wiki ingest: failed to increment fail count for %s (id=%d): %v", op.KnowledgeID, op.dbID, err)
+ diff --git a/internal/application/service/wiki_ingest_batch.go b/internal/application/service/wiki_ingest_batch.go
+-index edf2008..6d8a516 100644
++index edf2008..b249bc9 100644
+ --- a/internal/application/service/wiki_ingest_batch.go
+ +++ b/internal/application/service/wiki_ingest_batch.go
+-@@ -1222,7 +1222,8 @@ func (s *wikiIngestService) ProcessWikiFinalize(ctx context.Context, t *asynq.Ta
++@@ -628,6 +628,7 @@ func (s *wikiIngestService) ProcessWikiIngest(ctx context.Context, t *asynq.Task
++ 			if err != nil {
++ 				mapMu.Lock()
++ 				ingestFailed++
+++				op.modelUnavailable = types.IsModelUnavailable(err) // NarraTrace: wiki_narratrace.go, section 3
++ 				failedOps = append(failedOps, op)
++ 				if isLikelyRateLimitError(err) {
++ 					rateLimited = true
++@@ -711,6 +712,8 @@ func (s *wikiIngestService) ProcessWikiIngest(ctx context.Context, t *asynq.Task
++ 	// reduce). requeueFailedOps' fail_count budget bounds the retries and
++ 	// dead-letters a document whose slug fails/stays hot permanently.
++ 	unappliedSlugKIDs := make(map[string]struct{})
+++	// NarraTrace: documents whose slug failed only because the model was unavailable.
+++	unavailableSlugKIDs := make(map[string]struct{})
++ 	// collectUnapplied records every knowledge_id backing a slug we failed
++ 	// to apply. Caller holds no lock; it takes reduceMu itself.
++ 	collectUnapplied := func(updates []SlugUpdate) {
++@@ -794,6 +797,11 @@ func (s *wikiIngestService) ProcessWikiIngest(ctx context.Context, t *asynq.Task
++ 				// instead of silently dropping the row at trim time.
++ 				logger.Warnf(reduceCtx, "wiki ingest: reduce failed for slug %s: %v", slug, reduceErr)
++ 				collectUnapplied(updates)
+++				if types.IsModelUnavailable(reduceErr) {
+++					reduceMu.Lock()
+++					markModelUnavailable(unavailableSlugKIDs, updates)
+++					reduceMu.Unlock()
+++				}
++ 				if isLikelyRateLimitError(reduceErr) {
++ 					reduceMu.Lock()
++ 					rateLimited = true
++@@ -982,6 +990,7 @@ func (s *wikiIngestService) ProcessWikiIngest(ctx context.Context, t *asynq.Task
++ 			if _, already := failedKIDs[op.KnowledgeID]; already {
++ 				continue
++ 			}
+++			_, op.modelUnavailable = unavailableSlugKIDs[op.KnowledgeID]
++ 			failedOps = append(failedOps, op)
++ 			failedKIDs[op.KnowledgeID] = struct{}{}
++ 		}
++@@ -1222,7 +1231,8 @@ func (s *wikiIngestService) ProcessWikiFinalize(ctx context.Context, t *asynq.Ta
+  
+  	if len(affectedSlugs) > 0 {
+  		s.cleanDeadLinks(ctx, payload.KnowledgeBaseID, affectedSlugs, batchCtx)
+@@ -70,7 +146,7 @@ index edf2008..6d8a516 100644
+  	}
+  
+  	// A retract may leave one or more generated folders empty. Do not prune
+-@@ -1379,8 +1380,8 @@ func (s *wikiIngestService) mapOneDocument(
++@@ -1379,8 +1389,8 @@ func (s *wikiIngestService) mapOneDocument(
+  		chunks,
+  	)
+  	rawRuneCount := len([]rune(content))
+@@ -101,20 +177,24 @@ index 0eb678f..ccc5663 100644
+  	// this similarity are always included regardless of the top-K cap.
+ diff --git a/internal/application/service/wiki_narratrace.go b/internal/application/service/wiki_narratrace.go
+ new file mode 100644
+-index 0000000..fdd094e
++index 0000000..ef7c273
+ --- /dev/null
+ +++ b/internal/application/service/wiki_narratrace.go
+-@@ -0,0 +1,155 @@
++@@ -0,0 +1,193 @@
+ +package service
+ +
+-+// NarraTrace changes to WeKnora v0.9.0 (1 Dec 2026). Kept in this one file where possible,
+-+// so the patch is easy to carry to a new WeKnora version. Each change says the problem, why
+-+// it matters, and the fix. The patch also edits wiki_ingest.go (the constant below is now a
+-+// variable), wiki_ingest_batch.go (calls injectCrossLinksWholeWiki), wiki_ingest_dedup.go
+-+// (dedupCandidateTopK) and the folder-planning prompt's examples (English).
+++// NarraTrace changes to WeKnora v0.9.0 (1 and 4 Dec 2026). Kept in this one file where
+++// possible, so the patch is easy to carry to a new WeKnora version. Each change says the
+++// problem, why it matters, and the fix. The patch also edits wiki_ingest.go (the constant
+++// below is now a variable; requeueFailedOps), wiki_ingest_batch.go (calls
+++// injectCrossLinksWholeWiki; notes model-unavailable failures), wiki_ingest_dedup.go
+++// (dedupCandidateTopK), knowledge_process.go (isLikelyRateLimitError), the folder-planning
+++// prompt's examples (English), and adds internal/types/narratrace_model_unavailable.go and
+++// internal/router/narratrace_task.go (with the asynq server's IsFailure in task.go).
+ +
+ +import (
+ +	"context"
+++	"fmt"
+ +	"os"
+ +	"strconv"
+ +	"strings"
+@@ -260,17 +340,56 @@ index 0000000..fdd094e
+ +			linkedBatch, linkedOthers)
+ +	}
+ +}
+++
+++// ── 3. Work waiting for the model is never given up (4 Dec 2026) ─────────
+++//
+++// Problem: a document's wiki step had 5 retries about 30 s apart; after that WeKnora dropped
+++// it (task_dead_letters) and still counted the document as done. Why: our model's GPU can be
+++// unavailable for hours, so during the 2-3 Dec outage 31 of 100 reviews got no wiki pages at
+++// all. Fix: a failure that types.IsModelUnavailable recognises is put back in the queue with
+++// its fail_count unchanged (requeueFailedOps → releaseForModel), and the next batch backs off
+++// like a rate limit (isLikelyRateLimitError). Knowledge-graph, summary and other asynq tasks
+++// get the same treatment in internal/router/narratrace_task.go.
+++
+++// markModelUnavailable records the documents behind slug updates that failed because the
+++// model was unavailable. The caller holds the lock guarding into.
+++func markModelUnavailable(into map[string]struct{}, updates []SlugUpdate) {
+++	for _, u := range updates {
+++		if u.KnowledgeID != "" {
+++			into[u.KnowledgeID] = struct{}{}
+++		}
+++	}
+++}
+++
+++// releaseForModel puts a document op back in the queue without using its retry budget.
+++func (s *wikiIngestService) releaseForModel(ctx context.Context, op WikiPendingOp) error {
+++	logger.Infof(ctx, "wiki ingest: model unavailable for %s (%s); kept for retry without using a retry",
+++		op.KnowledgeID, op.DocTitle)
+++	if op.dbID == 0 {
+++		return nil
+++	}
+++	if err := s.pendingRepo.ReleaseByIDs(ctx, []int64{op.dbID}); err != nil {
+++		logger.Warnf(ctx, "wiki ingest: failed to release op id=%d for retry: %v", op.dbID, err)
+++		return fmt.Errorf("release model-unavailable op id=%d: %w", op.dbID, err)
+++	}
+++	return nil
+++}
+ diff --git a/internal/application/service/wiki_narratrace_test.go b/internal/application/service/wiki_narratrace_test.go
+ new file mode 100644
+-index 0000000..543c5cb
++index 0000000..1576b88
+ --- /dev/null
+ +++ b/internal/application/service/wiki_narratrace_test.go
+-@@ -0,0 +1,39 @@
++@@ -0,0 +1,122 @@
+ +package service
+ +
+ +import (
+++	"context"
+++	"errors"
+++	"fmt"
+ +	"strings"
+ +	"testing"
+++
+++	"github.com/Tencent/WeKnora/internal/types"
+ +)
+ +
+ +// NarraTrace: WEKNORA_WIKI_MAX_CONTENT_CHARS sets how much of a document the wiki reads.
+@@ -305,3 +424,216 @@ index 0000000..543c5cb
+ +		t.Fatalf("got %q, want it to contain %q", got, want)
+ +	}
+ +}
+++
+++// NarraTrace (4 Dec 2026): a wiki op that failed because the model was unavailable goes
+++// back in the queue without using its retry budget; any other failure still counts.
+++type wikiPendingRepoCountingCalls struct {
+++	wikiPendingRepoForCleanupTest
+++	incrCalls, releaseCalls, deleteCalls int
+++}
+++
+++func (r *wikiPendingRepoCountingCalls) IncrFailCount(ctx context.Context, id int64) (int, error) {
+++	r.incrCalls++
+++	return r.wikiPendingRepoForCleanupTest.IncrFailCount(ctx, id)
+++}
+++
+++func (r *wikiPendingRepoCountingCalls) ReleaseByIDs(ctx context.Context, ids []int64) error {
+++	r.releaseCalls++
+++	return r.wikiPendingRepoForCleanupTest.ReleaseByIDs(ctx, ids)
+++}
+++
+++func (r *wikiPendingRepoCountingCalls) DeleteByIDs(ctx context.Context, ids []int64) error {
+++	r.deleteCalls++
+++	return r.wikiPendingRepoForCleanupTest.DeleteByIDs(ctx, ids)
+++}
+++
+++func TestModelUnavailableWikiOpKeepsItsRetries(t *testing.T) {
+++	// fail_count already past the limit: a counted failure would be dead-lettered.
+++	repo := &wikiPendingRepoCountingCalls{}
+++	repo.incrCount = wikiMaxFailRetries + 1
+++	svc := &wikiIngestService{pendingRepo: repo}
+++	op := WikiPendingOp{Op: WikiOpIngest, KnowledgeID: "k1", DocTitle: "doc", dbID: 7, modelUnavailable: true}
+++	if err := svc.requeueFailedOps(context.Background(), WikiIngestPayload{}, []WikiPendingOp{op}); err != nil {
+++		t.Fatalf("requeueFailedOps: %v", err)
+++	}
+++	if repo.incrCalls != 0 || repo.deleteCalls != 0 || repo.releaseCalls != 1 {
+++		t.Fatalf("incr=%d delete=%d release=%d, want 0, 0, 1", repo.incrCalls, repo.deleteCalls, repo.releaseCalls)
+++	}
+++}
+++
+++func TestOtherWikiFailureStillUsesARetry(t *testing.T) {
+++	repo := &wikiPendingRepoCountingCalls{}
+++	repo.incrCount = 1
+++	svc := &wikiIngestService{pendingRepo: repo}
+++	op := WikiPendingOp{Op: WikiOpIngest, KnowledgeID: "k1", DocTitle: "doc", dbID: 7}
+++	if err := svc.requeueFailedOps(context.Background(), WikiIngestPayload{}, []WikiPendingOp{op}); err != nil {
+++		t.Fatalf("requeueFailedOps: %v", err)
+++	}
+++	if repo.incrCalls != 1 || repo.releaseCalls != 1 {
+++		t.Fatalf("incr=%d release=%d, want 1 and 1", repo.incrCalls, repo.releaseCalls)
+++	}
+++}
+++
+++func TestModelUnavailableIsRecognisedThroughWraps(t *testing.T) {
+++	body := `{"error":{"message":"The model is unavailable (narratrace_model_unavailable): waiting for a GPU","code":"narratrace_model_unavailable"}}`
+++	httpErr := fmt.Errorf("API request failed with status 503: %s", body)
+++	wrapped := fmt.Errorf("create chat completion: %w", httpErr)
+++	flattened := fmt.Errorf("graph extraction stopped: %v", wrapped)
+++	for _, err := range []error{httpErr, wrapped, flattened, fmt.Errorf("x: %w", types.ErrModelUnavailable)} {
+++		if !types.IsModelUnavailable(err) {
+++			t.Errorf("not recognised: %v", err)
+++		}
+++		if !isLikelyRateLimitError(err) {
+++			t.Errorf("no back-off for: %v", err)
+++		}
+++	}
+++	for _, err := range []error{nil, errors.New("API request failed with status 400: prompt too long"),
+++		context.DeadlineExceeded} {
+++		if types.IsModelUnavailable(err) {
+++			t.Errorf("wrongly recognised: %v", err)
+++		}
+++	}
+++}
+++
+++func TestModelUnavailableSlugsAreMarked(t *testing.T) {
+++	into := map[string]struct{}{}
+++	markModelUnavailable(into, []SlugUpdate{{KnowledgeID: "a"}, {KnowledgeID: ""}, {KnowledgeID: "b"}})
+++	if len(into) != 2 {
+++		t.Fatalf("got %v, want a and b", into)
+++	}
+++}
++diff --git a/internal/router/narratrace_task.go b/internal/router/narratrace_task.go
++new file mode 100644
++index 0000000..4e5adc2
++--- /dev/null
+++++ b/internal/router/narratrace_task.go
++@@ -0,0 +1,27 @@
+++package router
+++
+++// NarraTrace change to WeKnora v0.9.0 (4 Dec 2026): a task that failed only because the model
+++// was unavailable keeps its retry budget (types.IsModelUnavailable says why).
+++//
+++// asynq archives a task (task_dead_letters, document counted as done) once its retry count
+++// reaches MaxRetry. isTaskFailure tells asynq such an error is not a failure, so the retry
+++// count stays where it was: the task is tried again after modelUnavailableRetryDelay, for
+++// as long as the model stays unavailable. The dead-letter middleware and the per-document
+++// "enrichment finished" counter read the same retry count, so neither treats the attempt as
+++// final either. Any other error still counts, so a task that really fails still ends.
+++
+++import (
+++	"time"
+++
+++	"github.com/Tencent/WeKnora/internal/types"
+++)
+++
+++// modelUnavailableRetryDelay spaces the retries while the model is unavailable. The gateway
+++// only says so after waiting a while itself (gateway/sessions.py, unavailable_seconds), so
+++// this is added to that wait.
+++const modelUnavailableRetryDelay = 60 * time.Second
+++
+++// isTaskFailure is asynq.Config.IsFailure: false for "the model was unavailable".
+++func isTaskFailure(err error) bool {
+++	return !types.IsModelUnavailable(err)
+++}
++diff --git a/internal/router/narratrace_task_test.go b/internal/router/narratrace_task_test.go
++new file mode 100644
++index 0000000..485a533
++--- /dev/null
+++++ b/internal/router/narratrace_task_test.go
++@@ -0,0 +1,27 @@
+++package router
+++
+++import (
+++	"errors"
+++	"fmt"
+++	"testing"
+++
+++	"github.com/Tencent/WeKnora/internal/types"
+++)
+++
+++// NarraTrace (4 Dec 2026): "the model was unavailable" never uses a task's retry budget.
+++func TestModelUnavailableIsNotATaskFailure(t *testing.T) {
+++	unavailable := fmt.Errorf("create chat completion: API request failed with status 503: %s",
+++		`{"error":{"code":"narratrace_model_unavailable"}}`)
+++	if isTaskFailure(unavailable) {
+++		t.Error("model unavailable counted as a failure")
+++	}
+++	if got := asynqRetryDelayFunc(0, unavailable, nil); got != modelUnavailableRetryDelay {
+++		t.Errorf("retry delay %v, want %v", got, modelUnavailableRetryDelay)
+++	}
+++	if !isTaskFailure(errors.New("API request failed with status 400: prompt too long")) {
+++		t.Error("a real error isn't counted")
+++	}
+++	if !isTaskFailure(fmt.Errorf("x: %w", errors.New("boom"))) || isTaskFailure(types.ErrModelUnavailable) {
+++		t.Error("wrapped errors misread")
+++	}
+++}
++diff --git a/internal/router/task.go b/internal/router/task.go
++index b2fdffb..1eb7299 100644
++--- a/internal/router/task.go
+++++ b/internal/router/task.go
++@@ -120,6 +120,9 @@ const wikiIngestRetryDelay = 15 * time.Second
++ // progress for 7–10 minutes while the orphan lock expires AND the retry
++ // schedule catches up.
++ func asynqRetryDelayFunc(n int, e error, t *asynq.Task) time.Duration {
+++	if types.IsModelUnavailable(e) {
+++		return modelUnavailableRetryDelay // NarraTrace: see narratrace_task.go
+++	}
++ 	if errors.Is(e, service.ErrWikiIngestConcurrent) {
++ 		return wikiIngestRetryDelay
++ 	}
++@@ -142,6 +145,7 @@ func newAsynqServer(concurrency int, queues map[string]int) *asynq.Server {
++ 			Concurrency:    concurrency,
++ 			Queues:         queues,
++ 			RetryDelayFunc: asynqRetryDelayFunc,
+++			IsFailure:      isTaskFailure, // NarraTrace: see narratrace_task.go
++ 		},
++ 	)
++ }
++diff --git a/internal/types/narratrace_model_unavailable.go b/internal/types/narratrace_model_unavailable.go
++new file mode 100644
++index 0000000..a98d534
++--- /dev/null
+++++ b/internal/types/narratrace_model_unavailable.go
++@@ -0,0 +1,41 @@
+++package types
+++
+++// NarraTrace change to WeKnora v0.9.0 (4 Dec 2026): work waiting for the model is never
+++// given up.
+++//
+++// Problem: every LLM-backed task has a small retry budget (a knowledge-graph chunk gets 4
+++// attempts, a document's wiki step 6 quick tries about 30 s apart), after which WeKnora drops
+++// the work, records it only in task_dead_letters and still counts the document as done. Our
+++// model runs on a university GPU cluster through the NarraTrace gateway, and a GPU can be
+++// unavailable for many hours (2-3 Dec 2026: 15 hours). Why it matters: one build lost the
+++// wiki pages of 31 of its 100 reviews and part of its knowledge graph that way, while
+++// reporting success. Fix: the gateway marks an answer it could not give because the model
+++// was unavailable (no GPU yet, the job on the cluster ended, or the cluster unreachable)
+++// with ModelUnavailableMarker. Such an error is never counted against a retry budget: the
+++// work waits and is tried again until the model answers. Real model errors (a refused or
+++// malformed request, a prompt too long) keep WeKnora's normal limits.
+++
+++import (
+++	"errors"
+++	"strings"
+++)
+++
+++// ModelUnavailableMarker is in the body of the gateway's 503 reply (gateway/app.py,
+++// MODEL_UNAVAILABLE), so it reaches every error message that wraps the HTTP error.
+++const ModelUnavailableMarker = "narratrace_model_unavailable"
+++
+++// ErrModelUnavailable can be wrapped by code that knows the model is unavailable.
+++var ErrModelUnavailable = errors.New(ModelUnavailableMarker)
+++
+++// IsModelUnavailable reports whether err (or anything it wraps) says the model could not be
+++// reached, rather than that it answered badly. Matching the text keeps it working across
+++// every wrap (%w or %v) between the HTTP client and the task handler.
+++func IsModelUnavailable(err error) bool {
+++	if err == nil {
+++		return false
+++	}
+++	if errors.Is(err, ErrModelUnavailable) {
+++		return true
+++	}
+++	return strings.Contains(err.Error(), ModelUnavailableMarker)
+++}
+diff --git a/tests/test_gateway.py b/tests/test_gateway.py
+index 9461c48..b0e26d5 100644
+--- a/tests/test_gateway.py
++++ b/tests/test_gateway.py
+@@ -811,3 +811,93 @@ def test_no_key_without_a_complete_blythe_set_up(setup, monkeypatch):
+     reply = client.post("/keys", headers={"Authorization": "Bearer tok-ks"})
+     assert reply.status_code == 400 and "Blythe" in reply.json()["error"]["message"]
+     assert gateway.keys.variables("ks0610") is None
++
++
++# --- 4 Dec 2026: work waiting for the model is never given up -------------------------------
++# WeKnora (calling with a gateway key) hears "model unavailable" instead of waiting an hour,
++# sends the call again later without using a retry (server/weknora-app/narratrace.patch), and
++# a call sent again gets the first one's answer instead of a second place in the job's queue.
++
++
++@pytest.fixture
++def weknora(setup, monkeypatch):
++    import gateway.app as app_module
++
++    monkeypatch.setattr(app_module, "load_account", fake_load_account)
++    client, accounts, gateway = setup
++    gateway.settings.unavailable_seconds = 0.3
++    gateway.settings.patient_seconds = 5
++    key = client.post("/keys", headers={"Authorization": "Bearer tok-ks"}).json()["key"]
++    return client, accounts["ks0610"], gateway, key
++
++
++def test_weknora_hears_model_unavailable_while_the_job_waits_for_a_gpu(weknora):
++    from gateway.app import MODEL_UNAVAILABLE
++
++    client, account, gateway, key = weknora
++    account.queued = True  # SLURM keeps the job queued: no GPU yet
++    reply = chat(client, token=key)
++    assert reply.status_code == 503, reply.text
++    body = reply.json()["error"]
++    assert body["code"] == MODEL_UNAVAILABLE and MODEL_UNAVAILABLE in body["message"]
++    assert reply.headers["Retry-After"] == "60"
++    (record,) = calls(client)
++    assert record["status"] == "unavailable" and "GPU" in record["error"]
++    assert len(record["prompt"]) == 24
++
++    # A Windmill token's call (our own scripts) still waits, as before.
++    gateway.settings.timeout_seconds = 0.6
++    started = time.monotonic()
++    assert chat(client, messages=[{"role": "user", "content": "other"}]).status_code == 504
++    assert time.monotonic() - started >= 0.5
++
++
++def test_a_call_sent_again_waits_for_the_first_and_the_gpu_does_it_once(weknora):
++    client, account, gateway, key = weknora
++    account.paused = True  # the job is up but busy
++    gateway.settings.patient_seconds = 0.4
++    assert chat(client, token=key).status_code == 503  # gave up waiting: "send it again"
++    assert len(all_prompts(account)) == 1
++    replies = []
++    threads = [
++        threading.Thread(target=lambda: replies.append(chat(client, token=key))) for _ in range(2)
++    ]
++    gateway.settings.patient_seconds = 5
++    for thread in threads:
++        thread.start()
++    time.sleep(0.3)
++    account.paused = False
++    for thread in threads:
++        thread.join()
++    assert [r.status_code for r in replies] == [200, 200]
++    assert len(all_prompts(account)) == 1  # three sends, one prompt for the GPU
++    # Answered now, so sending it again is answered at once, still without the GPU.
++    again = chat(client, token=key)
++    assert again.status_code == 200
++    assert again.json()["choices"][0]["message"]["content"] == "echo: hello"
++    assert len(all_prompts(account)) == 1
++    records = calls(client)
++    assert [r["status"] for r in records] == ["unavailable", "ok", "ok", "ok"]
++    assert len({r["prompt"] for r in records}) == 1
++
++
++def test_a_failing_job_is_model_unavailable_for_weknora_but_not_a_bad_prompt(weknora):
++    from gateway.app import MODEL_UNAVAILABLE
++
++    client, account, gateway, key = weknora
++    account.fail_every_start = "CUDA out of memory"
++    reply = chat(client, token=key)
++    assert reply.status_code == 503 and reply.json()["error"]["code"] == MODEL_UNAVAILABLE
++    assert "CUDA out of memory" in reply.json()["error"]["message"]
++    account.fail_every_start = None
++    reply = chat(client, token=key, messages=[{"role": "user", "content": "TOO LONG"}])
++    assert reply.status_code == 400  # the call itself is wrong: no retrying helps
++    reply = chat(client, token=key, messages=[{"role": "user", "content": "BAD"}])
++    assert reply.status_code == 400
++
++
++def test_other_callers_calls_are_never_shared(setup):
++    client, accounts, _ = setup
++    assert chat(client).status_code == 200
++    assert chat(client).status_code == 200
++    assert len(all_prompts(accounts["ks0610"])) == 2
+diff --git a/tests/test_o2_completeness.py b/tests/test_o2_completeness.py
+new file mode 100644
+index 0000000..980f96c
+--- /dev/null
++++ b/tests/test_o2_completeness.py
+@@ -0,0 +1,271 @@
++"""O2: no build counts as finished with work missing (4 Dec 2026, f/dhr/O2/completeness.py).
++
++Needs DHR_TEST_DATABASE_URL (an empty test database). WeKnora's task_dead_letters table is made
++in the same test database, standing in for WeKnora's own.
++"""
++
++import json
++import os
++from datetime import datetime, timedelta, timezone
++
++import pytest
++
++from f.dhr.O2 import completeness, wiki_store
++
++
++@pytest.fixture
++def conn():
++    url = os.environ.get("DHR_TEST_DATABASE_URL")
++    if not url:
++        pytest.skip("set DHR_TEST_DATABASE_URL to an empty test database to run this")
++    os.environ["DHR_DATABASE_URL"] = url
++    from f.dhr.db import apply_migrations, connect
++
++    with connect(url) as conn:
++        for schema in ("corpus", "evaluation", "scratch"):
++            conn.execute(f"CREATE SCHEMA IF NOT EXISTS {schema}")
++        apply_migrations(conn)
++        conn.execute("DELETE FROM wiki.instances WHERE instance_id = 'c1'")
++        conn.execute(
++            "CREATE TABLE IF NOT EXISTS task_dead_letters (id serial, tenant_id bigint,"
++            " task_type text, scope text, scope_id text, related_id text, payload jsonb,"
++            " last_error text, fail_count int, failed_at timestamptz)"
++        )
++        conn.execute("DELETE FROM task_dead_letters")
++        conn.execute(
++            "INSERT INTO wiki.instances (instance_id, name, created_by, dataset, reviews, model,"
++            " weknora_kb_id, settings, created_at) VALUES ('c1', 'n', 'me', 'DHRC-100', 'all',"
++            " 'm', 'kb1', '{}', now() - interval '2 days')"
++        )
++        for doc, k, status in (
++            ("R1", "k1", "completed"),
++            ("R2", "k2", "completed"),
++            ("R3", "k3", "failed"),
++        ):
++            conn.execute(
++                "INSERT INTO wiki.documents (instance_id, doc_id, dataset, revision, file_name,"
++                " sha256, n_chars, knowledge_id, parse_status, error_message) VALUES ('c1', %s,"
++                " 'DHRC-100', 'r', %s, 'h', 10, %s, %s, %s)",
++                (doc, f"{doc}.md", k, status, "parser crashed" if status == "failed" else None),
++            )
++        yield conn
++
++
++def save_pages(conn, summaries):
++    """R2 always has an entity page; each review in `summaries` has its summary page."""
++    pages = [
++        {
++            "slug": "entity/x",
++            "title": "X",
++            "page_type": "entity",
++            "content": "x",
++            "out_links": [],
++            "source_refs": ["k2|R2.md"],
++        }
++    ] + [
++        {
++            "slug": f"summary/{k}",
++            "title": doc,
++            "page_type": "summary",
++            "content": "s",
++            "out_links": [],
++            "source_refs": [f"{k}|{doc}.md"],
++        }
++        for doc, k in summaries
++    ]
++    wiki_store.save_wiki(conn, "c1", pages, {})
++
++
++def dead_letter(conn, task, knowledge_id, when, scope_id="kb1"):
++    conn.execute(
++        "INSERT INTO task_dead_letters (task_type, scope, scope_id, related_id, last_error,"
++        " fail_count, failed_at) VALUES (%s, 'knowledge_base', %s, %s, 'status 503', 4, %s)",
++        (task, scope_id, knowledge_id, when),
++    )
++
++
++class FakeWeKnora:
++    def __init__(self):
++        self.reparsed = []
++
++    def reparse(self, knowledge_id):
++        self.reparsed.append(knowledge_id)
++        return {}
++
++
++def test_missing_work_is_found_per_review(conn):
++    save_pages(conn, [("R1", "k1")])  # R2 has pages but no summary; R3 failed
++    now = datetime.now(timezone.utc)
++    dead_letter(conn, "chunk:extract", "k1", now)  # R1's graph chunk was given up
++    dead_letter(conn, "wiki:ingest", "k9", now, scope_id="other-kb")  # not this build's
++    dead_letter(conn, "chunk:extract", "k9", now)  # this knowledge base, but no review
++    gaps = completeness.find_gaps(conn, "c1", "kb1", conn)
++    assert gaps["dead_letters_checked"]
++    by_doc = {g["doc_id"]: g["reasons"] for g in gaps["reviews"]}
++    assert set(by_doc) == {"R1", "R2", "R3"}
++    assert by_doc["R1"] == ["WeKnora gave up on chunk:extract: status 503"]
++    assert by_doc["R2"] == ["no summary page in the wiki"]
++    assert by_doc["R3"][0] == "failed in WeKnora: parser crashed"
++    assert [e["task_type"] for e in gaps["elsewhere"]] == ["chunk:extract"]
++
++    # Without WeKnora's records, the other two checks still run.
++    without = completeness.find_gaps(conn, "c1", "kb1", None)
++    assert not without["dead_letters_checked"]
++    assert {g["doc_id"] for g in without["reviews"]} == {"R2", "R3"}
++
++
++def test_reviews_are_run_again_until_nothing_is_missing(conn):
++    save_pages(conn, [("R1", "k1"), ("R3", "k3")])
++    conn.execute("UPDATE wiki.documents SET parse_status = 'completed' WHERE instance_id = 'c1'")
++    dead_letter(conn, "wiki:ingest", "k2", datetime.now(timezone.utc) - timedelta(hours=1))
++    wk = FakeWeKnora()
++    first = completeness.settle(conn, wk, "c1", "kb1", wconn=conn)
++    assert not first["complete"] and first["round"] == 1
++    assert wk.reparsed == ["k2"] and [r["doc_id"] for r in first["rerun"]] == ["R2"]
++    (reasons,) = conn.execute(
++        "SELECT reasons FROM wiki.repairs WHERE instance_id = 'c1' AND doc_id = 'R2'"
++    ).fetchone()
++    assert reasons == ["no summary page in the wiki", "WeKnora gave up on wiki:ingest: status 503"]
++
++    # R2 ran again and got its summary; the old dead letter is from before the re-run.
++    save_pages(conn, [("R1", "k1"), ("R2", "k2"), ("R3", "k3")])
++    assert completeness.settle(conn, wk, "c1", "kb1", wconn=conn)["complete"]
++    assert wk.reparsed == ["k2"]
++
++    # A dead letter after the re-run counts again.
++    dead_letter(conn, "chunk:extract", "k2", datetime.now(timezone.utc) + timedelta(minutes=1))
++    again = completeness.settle(conn, wk, "c1", "kb1", wconn=conn)
++    assert again["round"] == 2 and wk.reparsed == ["k2", "k2"]
++
++
++def test_a_review_still_missing_work_after_the_limit_fails_the_build(conn):
++    save_pages(conn, [("R1", "k1"), ("R3", "k3")])
++    conn.execute("UPDATE wiki.documents SET parse_status = 'completed' WHERE instance_id = 'c1'")
++    wk = FakeWeKnora()
++    for round_ in (1, 2):
++        assert (
++            completeness.settle(conn, wk, "c1", "kb1", max_reruns=2, wconn=None)["round"] == round_
++        )
++    stuck = completeness.settle(conn, wk, "c1", "kb1", max_reruns=2, wconn=None)
++    assert not stuck["complete"] and [r["doc_id"] for r in stuck["gave_up"]] == ["R2"]
++    assert wk.reparsed == ["k2", "k2"]
++    assert "R2 (no summary page in the wiki)" in completeness.describe(stuck["gave_up"])
++
++
++def test_calls_sent_again_and_answered_are_not_counted_as_never_answered(conn):
++    calls = [
++        {"id": "a", "at": 1, "purpose": "graph", "status": "unavailable", "prompt": "p1"},
++        {"id": "b", "at": 2, "purpose": "graph", "status": "ok", "prompt": "p1"},
++        {"id": "c", "at": 3, "purpose": "graph", "status": "unavailable", "prompt": "p2"},
++        {"id": "d", "at": 4, "purpose": "graph", "status": "unavailable", "prompt": "p2"},
++        {"id": "e", "at": 5, "purpose": "page_write", "status": "timeout"},  # before 4 Dec
++    ]
++    assert wiki_store.save_calls(conn, "c1", calls) == 5
++    summary = wiki_store.calls_summary(conn, "c1")
++    assert summary["calls"] == 5 and summary["failed"] == 4
++    assert summary["never_answered"] == 2  # p2 (once, though sent twice) and the old one
++    steps = {s["purpose"]: s for s in summary["steps"]}
++    assert steps["graph"]["never_answered"] == 1 and steps["page_write"]["never_answered"] == 1
++
++    from f.dhr.O2.app_backend import get_wikis
++
++    (build,) = [b for b in get_wikis.main()["builds"] if b["instance_id"] == "c1"]
++    assert build["n_failed_calls"] == 4 and build["n_never_answered"] == 2
++    assert build["n_rerun"] == 0 and build["repair_rounds"] == 0
++
++
++def test_check_wiki_runs_reviews_again_before_marking_a_build_built(conn, monkeypatch):
++    from f.dhr.O2.check_wiki import check_wiki
++
++    class Fake(FakeWeKnora):
++        shared = True
++
++        def documents(self, kb_id):
++            return [{"id": k, "parse_status": "completed"} for k in ("k1", "k2", "k3")]
++
++        def wiki_stats(self, kb_id):
++            return {"is_active": False, "pending_tasks": 0}
++
++        def wiki_pages(self, kb_id):
++            return []
++
++        def release_entry(self, entry_id, build):
++            return True
++
++    wk = Fake()
++    monkeypatch.setattr(check_wiki, "WeKnora", lambda: wk)
++    monkeypatch.setattr(check_wiki, "gateway_status", lambda model: {"error": "test"})
++    monkeypatch.setattr(check_wiki, "runner", lambda: "me")
++    monkeypatch.setattr(check_wiki, "llm_calls", lambda build: [])
++    monkeypatch.setattr(check_wiki, "save_wiki", lambda *a, **k: {"pages": 0})
++    monkeypatch.setattr(completeness, "weknora_db", lambda: None)
++    save_pages(conn, [("R1", "k1"), ("R3", "k3")])  # R2 is missing its summary page
++
++    first = check_wiki.main("c1", quiet_before=1, quiet_needed=2)
++    assert not first["done"] and first["quiet"] == 0
++    assert first["completeness"]["round"] == 1 and wk.reparsed == ["k2"]
++    build = wiki_store.get_instance(conn, "c1")
++    assert build["status"] == "building"
++    (note,) = conn.execute(
++        "SELECT status_note FROM wiki.instances WHERE instance_id = 'c1'"
++    ).fetchone()
++    assert note.startswith("Running 1 review(s) again (round 1): R2")
++    # Checks while it runs keep the note.
++    assert not check_wiki.main("c1", quiet_before=0, quiet_needed=2)["done"]
++    (note,) = conn.execute(
++        "SELECT status_note FROM wiki.instances WHERE instance_id = 'c1'"
++    ).fetchone()
++    assert note.startswith("Running 1 review(s) again")
++
++    save_pages(conn, [("R1", "k1"), ("R2", "k2"), ("R3", "k3")])
++    done = check_wiki.main("c1", quiet_before=1, quiet_needed=2)
++    assert done["done"] and done["completeness"]["complete"]
++    row = conn.execute(
++        "SELECT status, status_note FROM wiki.instances WHERE instance_id = 'c1'"
++    ).fetchone()
++    assert row[0] == "built"
++    assert "1 review(s) were run again (1 round(s))" in row[1]
++    assert "couldn't be read" in row[1]
++
++    # Someone else's check of a quiet build leaves it alone.
++    monkeypatch.setattr(check_wiki, "runner", lambda: "someone-else")
++    conn.execute("UPDATE wiki.instances SET status = 'building' WHERE instance_id = 'c1'")
++    other = check_wiki.main("c1", quiet_before=1, quiet_needed=2)
++    assert not other["done"] and "creator" in other["completeness"]["skipped"]
++
++
++def test_repair_reruns_a_finished_build_and_leaves_a_complete_one(conn, monkeypatch):
++    from f.dhr.O2.repair_wiki import repair_wiki
++
++    class Fake(FakeWeKnora):
++        def model_entry(self, model, user, in_use, build):
++            assert in_use("e1") == {} and build == "c1"
++            return {"id": "e1"}
++
++        def release_entry(self, entry_id, build):
++            return True
++
++    wk = Fake()
++    monkeypatch.setattr(repair_wiki, "WeKnora", lambda: wk)
++    monkeypatch.setattr(repair_wiki, "runner", lambda: "me")
++    monkeypatch.setattr(repair_wiki, "model_info", lambda model: {"id": model})
++    monkeypatch.setattr(completeness, "weknora_db", lambda: None)
++    conn.execute("UPDATE wiki.documents SET parse_status = 'completed' WHERE instance_id = 'c1'")
++    save_pages(conn, [("R1", "k1"), ("R3", "k3")])
++    wiki_store.set_status(conn, "c1", "built", finished=True)
++
++    result = repair_wiki.main("c1")
++    assert result["rerun"] == ["R2"] and wk.reparsed == ["k2"] and result["round"] == 1
++    assert wiki_store.get_instance(conn, "c1")["status"] == "building"
++    with pytest.raises(ValueError, match="still checking"):
++        repair_wiki.main("c1")
++
++    save_pages(conn, [("R1", "k1"), ("R2", "k2"), ("R3", "k3")])
++    wiki_store.set_status(conn, "c1", "built", finished=True)
++    assert repair_wiki.main("c1")["nothing_to_do"]
++    assert wiki_store.get_instance(conn, "c1")["status"] == "built"
++
++    monkeypatch.setattr(repair_wiki, "runner", lambda: "someone-else")
++    with pytest.raises(ValueError, match="only they can repair it"):
++        repair_wiki.main("c1")
++    assert json.dumps(result)  # the flow's result is plain JSON

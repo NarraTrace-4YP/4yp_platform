@@ -32,6 +32,8 @@ def failure(status: str, error: str | None) -> str | None:
         return None
     if status == "timeout":
         return "no answer in time (waiting for a GPU?)"
+    if status == "unavailable":
+        return "model unavailable (waiting for a GPU): sent again later"
     text = (error or "").lower()
     if text.startswith("prompt too long"):
         return "prompt too long for the model"

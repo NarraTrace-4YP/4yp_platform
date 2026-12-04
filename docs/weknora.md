@@ -82,11 +82,37 @@ which reads `WEKNORA_WIKI_MAX_CONTENT_CHARS` characters (300,000 in `compose.yam
 
 ### Our WeKnora build
 
-`server/weknora-app/narratrace.patch` changes four things compiled into WeKnora v0.9.0
+`server/weknora-app/narratrace.patch` changes five things compiled into WeKnora v0.9.0
 (`server/weknora-app/README.md` has the details): the read limit above, links across the
 whole wiki rather than one batch at a time, English examples in the folder-planning prompt
-(no more Chinese folder names), and 10 instead of 5 look-alike pages offered when merging
-duplicates. `server/update.sh` builds the image; the first build takes a while.
+(no more Chinese folder names), 10 instead of 5 look-alike pages offered when merging
+duplicates, and (4 Dec 2026) work waiting for the model is never given up (below).
+`server/update.sh` builds the image; the first build takes a while.
+
+## No work is dropped (4 Dec 2026)
+
+Before 4 Dec, a long wait for a GPU could make WeKnora give up on part of a build and the
+pipeline still mark it built: the DHRC-100 build lost all wiki pages for 31 of its 100
+reviews and part of its knowledge graph during a 15-hour wait. Now:
+
+- **WeKnora keeps the work.** The gateway tells WeKnora "model unavailable" while there is
+  no GPU, and our WeKnora build tries the call again a minute later without using up a
+  retry, for as long as it takes. Errors that retrying can't fix (a prompt too long, a
+  refused request) still end the work after WeKnora's usual retries.
+- **A build isn't built until nothing is missing.** When WeKnora goes quiet, `check_wiki`
+  looks for reviews WeKnora failed, reviews with no summary page (WeKnora writes one per
+  review), and work WeKnora gave up on (its `task_dead_letters` table, which the pipeline's
+  login may read). Each such review is run again in WeKnora (its chunks, graph and wiki
+  pages are redone) and the build keeps building; the O2 app's status note says which and
+  why, and `wiki.repairs` keeps a row per re-run. A review still missing work after 3
+  re-runs fails the build, naming it, rather than the build counting as built.
+- **The O2 app counts calls honestly.** Calls "not answered at first" (most: no GPU yet,
+  sent again and answered later) are shown apart from calls **never answered**.
+
+To finish an older build that was marked built with work missing, run the flow
+`f/dhr/O2/repair` with its `instance_id` (you must have made it). It runs only the reviews
+missing work again, in place, then checks the build like a new one and copies it into the
+analysis graph again. A build with nothing missing is left as it is.
 
 ## Deleting a wiki
 

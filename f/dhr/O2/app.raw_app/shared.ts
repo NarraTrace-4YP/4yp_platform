@@ -55,7 +55,10 @@ export type Build = {
   progress: Progress | null
   review_status: Record<string, number>
   n_calls: number // model calls recorded for it (wiki.model_calls)
-  n_failed_calls: number
+  n_failed_calls: number // not answered when made (most are sent again and answered later)
+  n_never_answered: number // not answered when made and never answered later either
+  n_rerun: number // reviews run again because work was missing (wiki.repairs)
+  repair_rounds: number
   documents: ReviewRow[]
 }
 
@@ -64,6 +67,7 @@ export type CallStep = {
   purpose: string
   calls: number
   failed: number
+  never_answered: number
   prompt_tokens: number
   completion_tokens: number
   seconds: number
@@ -73,7 +77,7 @@ export type ModelCall = {
   at: string
   model: string | null
   purpose: string
-  status: 'ok' | 'error' | 'timeout'
+  status: 'ok' | 'error' | 'timeout' | 'unavailable'
   failure: string | null
   seconds: number | null
   prompt_tokens: number
@@ -83,6 +87,7 @@ export type ModelCall = {
 export type ModelCalls = {
   calls: number
   failed: number
+  never_answered: number
   prompt_tokens: number
   completion_tokens: number
   first: string | null
