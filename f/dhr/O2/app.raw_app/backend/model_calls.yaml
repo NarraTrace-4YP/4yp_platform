@@ -1,0 +1,4 @@
+type: script
+name: One wiki build's model calls
+fields: {}
+path: f/dhr/O2/app_backend/get_model_calls
