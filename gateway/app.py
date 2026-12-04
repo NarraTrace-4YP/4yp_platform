@@ -49,7 +49,12 @@ from .keys import PREFIX as KEY_PREFIX
 from .keys import Keys
 from .openai_format import RequestError, to_completion, to_prompt
 from .purposes import purpose as call_purpose
-from .sessions import MODELS, RETIRED, GatewayError, Session, Settings, describe
+from .sessions import MODELS, RETIRED, GatewayError, Session, Settings, describe, prompt_key
+
+# In the body of a 503 telling WeKnora the model is unavailable (4 Dec 2026). Our WeKnora build
+# looks for it (server/weknora-app/narratrace.patch, IsModelUnavailable) and then tries the
+# call again later without using up a retry, so no work is dropped while a GPU is awaited.
+MODEL_UNAVAILABLE = "narratrace_model_unavailable"
 
 
 def error(status: int, message: str, kind: str, code: str | None = None) -> JSONResponse:
@@ -57,6 +62,20 @@ def error(status: int, message: str, kind: str, code: str | None = None) -> JSON
     return JSONResponse(
         {"error": {"message": message, "type": kind, "code": code, "param": None}}, status
     )
+
+
+def model_unavailable(reason: str, retry_after: int = 60) -> JSONResponse:
+    """A 503 saying the call couldn't be answered because the model wasn't available (no GPU
+    yet, the job ended, Blythe unreachable): try again later; nothing about the call was
+    wrong."""
+    reply = error(
+        503,
+        f"The model is unavailable ({MODEL_UNAVAILABLE}): {reason}. Send the call again later.",
+        "server",
+        MODEL_UNAVAILABLE,
+    )
+    reply.headers["Retry-After"] = str(retry_after)
+    return reply
 
 
 class Windmill:
@@ -369,8 +388,10 @@ def create_app(gateway: Gateway | None = None) -> FastAPI:
     ):
         """Your own calls, oldest first: at (Unix time), id, model, build (the wiki build that
         made it: the X-NarraTrace-Build header), purpose (gateway/purposes.py), status (ok,
-        error, timeout), error, seconds, prompt_tokens, completion_tokens, run_id (the job on
-        Blythe). Filter by build, model or time (since/until, Unix seconds); limit = newest N."""
+        error, timeout, or unavailable: WeKnora was told to send it again later), error,
+        seconds, prompt_tokens, completion_tokens, run_id (the job on Blythe), prompt (a
+        fingerprint: the same call sent again has the same one; 4 Dec 2026 on). Filter by
+        build, model or time (since/until, Unix seconds); limit = newest N."""
         user, _, problem = caller(request)
         if problem:
             return problem
@@ -424,21 +445,55 @@ def create_app(gateway: Gateway | None = None) -> FastAPI:
                 }
             )
 
-        future = gateway.session(user, token, key).submit(prompt)
-        try:
-            result = await asyncio.wait_for(
-                asyncio.wrap_future(future), timeout=gateway.settings.timeout_seconds
-            )
-        except asyncio.TimeoutError:
+        # WeKnora calls with a gateway key. Its calls are shared (sent again, they get the
+        # first one's answer) and, rather than waiting up to an hour, it hears "model
+        # unavailable" when no job is running, so it can try again later without giving the
+        # work up (4 Dec 2026; sessions.py and server/weknora-app/narratrace.patch).
+        weknora = token.startswith(KEY_PREFIX)
+        settings = gateway.settings
+        session = gateway.session(user, token, key)
+        call["prompt"] = prompt_key(prompt)
+        future = session.submit(prompt, share=weknora)
+        waiting = asyncio.wrap_future(future)
+        limit = settings.patient_seconds if weknora else settings.timeout_seconds
+        step = max(0.01, min(1.0, settings.unavailable_seconds / 4, limit / 4))
+        not_running_since: float | None = None
+        unavailable: str | None = None
+        while True:
+            # asyncio.wait never cancels what it waits for: a shared call carries on.
+            done, _ = await asyncio.wait({waiting}, timeout=step)
+            if done:
+                break
+            now = time.monotonic()
+            if now - started >= limit:
+                unavailable = "no answer in time (waiting for a GPU?)"
+                break
+            if weknora:
+                if session.running():
+                    not_running_since = None
+                elif not_running_since is None:
+                    not_running_since = now
+                elif now - not_running_since >= settings.unavailable_seconds:
+                    unavailable = "no model job running yet (waiting for a GPU)"
+                    break
+        if unavailable is not None:
+            if weknora:
+                finish("unavailable", unavailable)
+                return model_unavailable(unavailable)
             future.cancel()
-            finish("timeout", "no answer in time (waiting for a GPU?)")
+            finish("timeout", unavailable)
             return error(
                 504, "No answer in time: the model may still be waiting for a GPU.", "timeout"
             )
+        try:
+            result = waiting.result()
         except RequestError as problem:
             finish("error", str(problem))
             return error(400, str(problem), "invalid_request_error")
         except (GatewayError, BlytheError) as problem:
+            if weknora:  # Blythe or the job failed, not the call: try it again later
+                finish("unavailable", str(problem))
+                return model_unavailable(str(problem)[:300])
             finish("error", str(problem))
             return error(502, str(problem), "server")
         if result.get("error"):

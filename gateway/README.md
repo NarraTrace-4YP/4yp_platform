@@ -63,9 +63,24 @@ penalties, images, and forcing a particular tool. `GET /v1/models` names the mod
 `GET /calls` your calls one by one (`?build=<instance_id>`, `?model=`, `?since=`/`?until=` in
 Unix seconds), each with its wiki build (the `X-NarraTrace-Build` header, which WeKnora
 sends from your model entry while a build runs), its step (`gateway/purposes.py`, or the
-`X-NarraTrace-Purpose` header our own code sends), outcome (ok, error, timeout), tokens,
-seconds and Blythe job. Every call is recorded in the gateway's `usage.jsonl`, failed ones
-too (since 29 Nov 2026), but never its prompt or answer.
+`X-NarraTrace-Purpose` header our own code sends), outcome (ok, error, timeout,
+unavailable), tokens, seconds, Blythe job and a fingerprint of its prompt (`prompt`, since
+4 Dec 2026: the same call sent again has the same one). Every call is recorded in the
+gateway's `usage.jsonl`, failed ones too (since 29 Nov 2026), but never its prompt or answer.
+
+### WeKnora's calls are never given up (4 Dec 2026)
+
+Calls made with a gateway key (WeKnora's) don't wait an hour. If no model job is running
+for `unavailable_seconds` (90) while a call waits, or it has waited `patient_seconds` (20
+minutes) in all, or the job on Blythe fails, the gateway answers **503** with the code
+`narratrace_model_unavailable` and `Retry-After: 60`. Our WeKnora build
+(`server/weknora-app`) then sends the call again later without using up a retry, for as long
+as it takes, so no work is dropped while a GPU is awaited. Those calls are shared: a call
+sent again while the first is still with the job, or within 3 hours of its answer, gets that
+answer instead of a second place in the job's queue, so the GPU never does the same work
+twice. Calls made with a Windmill token (our own scripts) are never shared and still wait
+up to `timeout_seconds` (an hour), as before. All these are settings (`GATEWAY_<NAME>` in
+`.env`).
 
 ## What to expect
 

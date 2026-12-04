@@ -21,8 +21,8 @@ export default function WikisTab({ builds, build, onChoose }: Props) {
       <div className="page">
         <h2>No wikis yet</h2>
         <p>
-          Run <code>f/dhr/O2/pipeline</code> in Windmill to build the first one. The Overview
-          lists what to set up first.
+          Run <code>f/dhr/O2/pipeline</code> in Windmill to build the first one. The Overview lists
+          what to set up first.
         </p>
       </div>
     )
@@ -70,7 +70,19 @@ export default function WikisTab({ builds, build, onChoose }: Props) {
                   <td className="num">
                     {b.n_calls ? formatNumber(b.n_calls) : '—'}
                     {b.n_failed_calls > 0 && (
-                      <div className="error small">{formatNumber(b.n_failed_calls)} not answered</div>
+                      <div className="muted small">
+                        {formatNumber(b.n_failed_calls)} not answered at first
+                      </div>
+                    )}
+                    {b.n_never_answered > 0 && (
+                      <div className="error small">
+                        {formatNumber(b.n_never_answered)} never answered
+                      </div>
+                    )}
+                    {b.n_rerun > 0 && (
+                      <div className="muted small">
+                        {formatNumber(b.n_rerun)} review(s) run again
+                      </div>
                     )}
                   </td>
                   <td>
@@ -139,17 +151,25 @@ function BuildDetail({ build }: { build: Build }) {
         </dd>
         <dt>Knowledge graph</dt>
         <dd>{kb?.knowledge_graph ? 'on (see the Knowledge graph tab)' : 'off'}</dd>
-        {kb && (kb.ingest_batch_size || kb.ingest_map_parallel || kb.ingest_reduce_parallel || kb.ingest_max_inflight) ? (
+        {kb &&
+        (kb.ingest_batch_size ||
+          kb.ingest_map_parallel ||
+          kb.ingest_reduce_parallel ||
+          kb.ingest_max_inflight) ? (
           <>
             <dt>Throughput</dt>
             <dd className="small">
-              batch {kb.ingest_batch_size || 'default'} · read {kb.ingest_map_parallel || 'default'} ·
-              write {kb.ingest_reduce_parallel || 'default'} · batches {kb.ingest_max_inflight || 'default'}
+              batch {kb.ingest_batch_size || 'default'} · read {kb.ingest_map_parallel || 'default'}{' '}
+              · write {kb.ingest_reduce_parallel || 'default'} · batches{' '}
+              {kb.ingest_max_inflight || 'default'}
             </dd>
           </>
         ) : null}
         <dt>Template labels</dt>
-        <dd>{GUIDANCES[build.settings.template_guidance ?? 'none'] ?? build.settings.template_guidance}</dd>
+        <dd>
+          {GUIDANCES[build.settings.template_guidance ?? 'none'] ??
+            build.settings.template_guidance}
+        </dd>
         <dt>Granularity</dt>
         <dd>{build.settings.granularity ?? 'standard'}</dd>
         <dt>Model</dt>
@@ -167,7 +187,11 @@ function BuildDetail({ build }: { build: Build }) {
           <h3>Pages by type</h3>
           <div className="type-bar" role="img" aria-label="Pages by type">
             {types.map(([t, n]) => (
-              <span key={t} style={{ flexGrow: n, background: typeColour(t) }} title={`${t}: ${n}`} />
+              <span
+                key={t}
+                style={{ flexGrow: n, background: typeColour(t) }}
+                title={`${t}: ${n}`}
+              />
             ))}
           </div>
           <ul className="legend">
@@ -217,20 +241,20 @@ function BuildDetail({ build }: { build: Build }) {
         </table>
       </div>
       <p className="muted small">
-        Joined: paragraphs rejoined across a page break before upload. * WeKnora’s wiki reads
-        only the first {formatNumber(WIKI_READ_LIMIT)} characters of each review, so its pages
-        come from the start of this one.
+        Joined: paragraphs rejoined across a page break before upload. * WeKnora’s wiki reads only
+        the first {formatNumber(WIKI_READ_LIMIT)} characters of each review, so its pages come from
+        the start of this one.
       </p>
 
       <ModelCallHistory build={build} />
 
       <h3>Deleting this wiki</h3>
       <p className="small">
-        To delete it completely (WeKnora’s knowledge base, its pages and knowledge graph, the
-        copy shown here, and the model job it left running on Blythe), run{' '}
-        <code>f/dhr/O2/delete_wiki</code> in Windmill with <code>{build.instance_id}</code> as
-        both <code>instance_id</code> and <code>confirm</code>. Only {build.created_by}, who
-        made it, can.
+        To delete it completely (WeKnora’s knowledge base, its pages and knowledge graph, the copy
+        shown here, and the model job it left running on Blythe), run{' '}
+        <code>f/dhr/O2/delete_wiki</code> in Windmill with <code>{build.instance_id}</code> as both{' '}
+        <code>instance_id</code> and <code>confirm</code>. Only {build.created_by}, who made it,
+        can.
       </p>
 
       <details className="instructions">
@@ -290,8 +314,8 @@ function ModelCallHistory({ build }: { build: Build }) {
       {!error && !calls && <p className="muted small">Loading…</p>}
       {calls && calls.calls === 0 && (
         <p className="small">
-          None recorded yet. Calls are copied in at every check while the build runs. For a
-          build from before 29 Nov 2026, {build.created_by} can fetch them by running{' '}
+          None recorded yet. Calls are copied in at every check while the build runs. For a build
+          from before 29 Nov 2026, {build.created_by} can fetch them by running{' '}
           <code>f/dhr/O2/model_calls</code> in Windmill with <code>{build.instance_id}</code>.
         </p>
       )}
@@ -300,15 +324,20 @@ function ModelCallHistory({ build }: { build: Build }) {
           <p className="small">
             {formatNumber(calls.calls)} calls
             {calls.failed > 0 && (
-              <span className="error"> ({formatNumber(calls.failed)} not answered)</span>
-            )}{' '}
-            · {formatNumber(calls.prompt_tokens)} tokens in, {formatNumber(calls.completion_tokens)}{' '}
-            out · {formatDateTime(calls.first)} to {formatDateTime(calls.last)}
+              <span className="muted"> ({formatNumber(calls.failed)} not answered at first</span>
+            )}
+            {calls.failed > 0 && calls.never_answered > 0 && (
+              <span className="error">, {formatNumber(calls.never_answered)} never answered</span>
+            )}
+            {calls.failed > 0 && calls.never_answered === 0 && ', all answered later'}
+            {calls.failed > 0 && ')'} · {formatNumber(calls.prompt_tokens)} tokens in,{' '}
+            {formatNumber(calls.completion_tokens)} out · {formatDateTime(calls.first)} to{' '}
+            {formatDateTime(calls.last)}
           </p>
           {calls.matched.some((m) => m !== 'tag') && (
             <p className="note small">
-              This build is from before calls were tagged, so its calls were matched by who
-              ran it, its model and when it ran.
+              This build is from before calls were tagged, so its calls were matched by who ran it,
+              its model and when it ran.
               {calls.matched.includes('time-shared') &&
                 ' Another build of theirs on the same model ran at the same time, so some of these calls may be that build’s.'}
             </p>
@@ -319,7 +348,8 @@ function ModelCallHistory({ build }: { build: Build }) {
                 <tr>
                   <th>Wiki step</th>
                   <th className="num">Calls</th>
-                  <th className="num">Not answered</th>
+                  <th className="num">Not answered at first</th>
+                  <th className="num">Never answered</th>
                   <th className="num">Tokens in</th>
                   <th className="num">Tokens out</th>
                   <th className="num">Time (total)</th>
@@ -331,6 +361,9 @@ function ModelCallHistory({ build }: { build: Build }) {
                     <td>{CALL_STEPS[s.purpose] ?? s.purpose}</td>
                     <td className="num">{formatNumber(s.calls)}</td>
                     <td className="num">{s.failed ? formatNumber(s.failed) : '—'}</td>
+                    <td className={`num${s.never_answered ? ' error' : ''}`}>
+                      {s.never_answered ? formatNumber(s.never_answered) : '—'}
+                    </td>
                     <td className="num">{formatNumber(s.prompt_tokens)}</td>
                     <td className="num">{formatNumber(s.completion_tokens)}</td>
                     <td className="num">{formatSeconds(s.seconds)}</td>
@@ -341,7 +374,9 @@ function ModelCallHistory({ build }: { build: Build }) {
           </div>
           <p className="muted small">
             Time includes waiting: for a GPU, and behind other calls the model was already
-            answering.
+            answering. A call not answered at first (usually: no GPU yet) is sent again by WeKnora
+            until it is answered; “never answered” counts the ones that weren’t. A build isn’t
+            marked built while a review is missing work: that review is run again first.
           </p>
 
           <details className="instructions">

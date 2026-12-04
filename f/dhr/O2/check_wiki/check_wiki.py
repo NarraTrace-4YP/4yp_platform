@@ -36,8 +36,15 @@ database into wiki.kg_nodes / wiki.kg_relations (f/dhr/O2/kgraph.py) for the O2 
 graph database can't be read, the check says so in its result and carries on.
 
 The flow runs this every few minutes until the build has been quiet (every review finished,
-nothing queued, builder idle) on `quiet_needed` checks in a row, then marks the build
-"built". Safe to run on its own at any time for any build you made.
+nothing queued, builder idle) on `quiet_needed` checks in a row. Then, before the build is
+marked "built", it checks that nothing is missing (4 Dec 2026, f/dhr/O2/completeness.py:
+"calls simply can not be ignored if they were attempted"): a review WeKnora failed, one with
+no summary page, or one whose wiki or knowledge-graph work WeKnora gave up on, is run again
+in WeKnora and the checks carry on; a review still missing work after `max_reruns` re-runs
+fails the build, naming it, instead of it counting as built. Only the build's creator's
+checks do this (the re-runs call the model through their WeKnora entry); anyone else's
+check leaves a quiet build's status alone. Safe to run on its own at any time for any build
+you made: for a finished build, f/dhr/O2/repair runs it after starting the model.
 """
 
 from __future__ import annotations
@@ -46,6 +53,7 @@ from ...db import apply_migrations, connect
 from ...llm import calls as llm_calls
 from ...llm import describe_gateway, gateway_status
 from ...weknora import WeKnora
+from ..completeness import describe, settle
 from ..folders import ask_model, english_folders, model_is_up
 from ..kgraph import copy_graph
 from ..progress import FINISHED, build_progress, report
@@ -60,7 +68,7 @@ from ..wiki_store import (
 )
 
 
-def main(instance_id: str, quiet_before: int = 0, quiet_needed: int = 2):
+def main(instance_id: str, quiet_before: int = 0, quiet_needed: int = 2, max_reruns: int = 3):
     wk = WeKnora()
     with connect() as conn:
         apply_migrations(conn)
@@ -152,12 +160,56 @@ def main(instance_id: str, quiet_before: int = 0, quiet_needed: int = 2):
         idle = not stats.get("is_active") and not stats.get("pending_tasks")
         quiet = quiet_before + 1 if all_finished and idle else 0
         done = quiet >= quiet_needed
-        if done:
-            note = f"{len(failed)} file(s) failed in WeKnora" if failed else None
-            set_status(conn, instance_id, "built", note, finished=True)
-            release_build(wk, build)
+        completeness = None
+        if done and build["created_by"] != runner():
+            # Only the creator's check may run reviews again: leave the status alone.
+            done, completeness = False, {"skipped": "only the build's creator finishes it"}
+        elif done:
+            completeness = settle(conn, wk, instance_id, kb_id, max_reruns)
+            rounds, reran = conn.execute(
+                "SELECT coalesce(max(round), 0), count(DISTINCT doc_id) FROM wiki.repairs"
+                " WHERE instance_id = %s",
+                (instance_id,),
+            ).fetchone()
+            if completeness["complete"]:
+                notes = []
+                if reran:
+                    notes.append(f"{reran} review(s) were run again ({rounds} round(s))")
+                if not completeness["dead_letters_checked"]:
+                    notes.append("WeKnora's records of dropped work couldn't be read")
+                set_status(conn, instance_id, "built", "; ".join(notes) or None, finished=True)
+                release_build(wk, build)
+            elif "rerun" in completeness:
+                done, quiet = False, 0
+                again = completeness["rerun"]
+                print(
+                    f"Not finished: running {len(again)} review(s) again in WeKnora"
+                    f" (round {completeness['round']}): {describe(again)}",
+                    flush=True,
+                )
+                set_status(
+                    conn,
+                    instance_id,
+                    "building",
+                    f"Running {len(again)} review(s) again (round {completeness['round']}):"
+                    f" {describe(again, 3)}",
+                )
+            else:
+                stuck = completeness["gave_up"]
+                note = (
+                    f"{len(stuck)} review(s) still missing work after {max_reruns} re-run(s):"
+                    f" {describe(stuck)}"
+                )
+                print(f"The build failed: {note}", flush=True)
+                set_status(conn, instance_id, "failed", note[:2000], finished=True)
+                release_build(wk, build)
         else:
-            set_status(conn, instance_id, "building", None)
+            # Keep saying which reviews are being run again while they run.
+            (note,) = conn.execute(
+                "SELECT status_note FROM wiki.instances WHERE instance_id = %s", (instance_id,)
+            ).fetchone()
+            keep = note if (note or "").startswith("Running ") else None
+            set_status(conn, instance_id, "building", keep)
     report(progress, 99 if done else None)
     if done:
         print(f"The build is finished: {quiet_needed} quiet checks in a row.", flush=True)
@@ -174,6 +226,7 @@ def main(instance_id: str, quiet_before: int = 0, quiet_needed: int = 2):
         "knowledge_graph": graph,
         "folders": folders,
         "model_calls": model_calls,
+        "completeness": completeness,
         "progress": progress["line"],
         "percent": 100 if done else progress["percent"],
     }

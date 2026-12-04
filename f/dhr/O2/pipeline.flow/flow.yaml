@@ -179,8 +179,9 @@ value:
             expr: flow_input.template_guidance
         path: f/dhr/O2/create_wiki/create_wiki
     - id: wait_for_wiki
-      summary: Check every few minutes until WeKnora has finished, saving the wiki
-        each time
+      summary: Check every few minutes until WeKnora has finished and nothing is
+        missing (a review missing work is run again), saving the wiki each time
+        (at most 7 days)
       value:
         type: whileloopflow
         modules:
@@ -198,6 +199,9 @@ value:
                 quiet_needed:
                   type: static
                   value: 2
+                max_reruns:
+                  type: static
+                  value: 3
               path: f/dhr/O2/check_wiki/check_wiki
             retry:
               constant:
@@ -212,7 +216,7 @@ value:
             timeout:
               type: static
               value: 1800
-        max_duration_secs: 259200
+        max_duration_secs: 604800
         skip_failures: false
     - id: to_neo4j
       summary: Copy the wiki and its knowledge graph into the analysis graph (Neo4j
@@ -268,7 +272,9 @@ value:
       color: green
       end_id: wait_for_wiki
       note: A fresh WeKnora knowledge base per run; the wiki is copied into the
-        database at every check.
+        database at every check. While the model waits for a GPU, WeKnora keeps its
+        work and tries again later; before the build counts as built, any review
+        still missing work is run again (f/dhr/O2/completeness.py).
       start_id: create_wiki
     - summary: Copy and report
       color: gray
@@ -434,10 +440,10 @@ schema:
         - chosen
     start_model:
       type: boolean
-      description: "Submit the model job on your Blythe account first (leave on unless
+      description: 'Submit the model job on your Blythe account first (leave on unless
         it is already running). Either way the flow waits until the model
         answers, checking every check_every_minutes; SLURM may keep the job
-        queued for days."
+        queued for days.'
       default: true
     template_guidance:
       type: string

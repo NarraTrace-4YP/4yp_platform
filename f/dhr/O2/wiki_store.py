@@ -62,8 +62,8 @@ def save_calls(conn, instance_id: str, calls: list[dict], matched: str = "tag") 
     for c in calls:
         row = conn.execute(
             "INSERT INTO wiki.model_calls (instance_id, call_id, at, model, purpose, status,"
-            " error, seconds, prompt_tokens, completion_tokens, run_id, matched)"
-            " VALUES (%s, %s, to_timestamp(%s), %s, %s, %s, %s, %s, %s, %s, %s, %s)"
+            " error, seconds, prompt_tokens, completion_tokens, run_id, matched, prompt)"
+            " VALUES (%s, %s, to_timestamp(%s), %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
             " ON CONFLICT DO NOTHING RETURNING 1",
             (
                 instance_id,
@@ -78,21 +78,40 @@ def save_calls(conn, instance_id: str, calls: list[dict], matched: str = "tag") 
                 int(c.get("completion_tokens") or 0),
                 c.get("run_id"),
                 matched,
+                c.get("prompt"),
             ),
         ).fetchone()
         new += bool(row)
     return new
 
 
+# Per call: answered later means a call not answered (the model was unavailable, say) whose
+# prompt was sent again and answered (4 Dec 2026: WeKnora sends such calls again until they
+# are). Calls recorded before then have no prompt fingerprint, so each unanswered one counts
+# as never answered.
+CALLS_SQL = """
+WITH calls AS (
+    SELECT c.*, (c.status <> 'ok') AS unanswered,
+           (c.status <> 'ok' AND c.prompt IS NOT NULL AND EXISTS (
+                SELECT 1 FROM wiki.model_calls a
+                WHERE a.instance_id = c.instance_id AND a.prompt = c.prompt
+                  AND a.status = 'ok')) AS answered_later
+    FROM wiki.model_calls c WHERE c.instance_id = %s
+)
+SELECT coalesce(purpose, 'unknown'), count(*), count(*) FILTER (WHERE unanswered),
+       sum(prompt_tokens), sum(completion_tokens), round(sum(seconds)::numeric, 1),
+       min(at), max(at),
+       count(*) FILTER (WHERE unanswered AND NOT answered_later),
+       count(DISTINCT coalesce(prompt, call_id)) FILTER (WHERE unanswered AND NOT answered_later)
+FROM calls GROUP BY 1 ORDER BY 2 DESC
+"""
+
+
 def calls_summary(conn, instance_id: str) -> dict:
-    """A build's model calls in short: totals, and per wiki step."""
-    rows = conn.execute(
-        "SELECT coalesce(purpose, 'unknown'), count(*),"
-        " count(*) FILTER (WHERE status <> 'ok'), sum(prompt_tokens), sum(completion_tokens),"
-        " round(sum(seconds)::numeric, 1), min(at), max(at)"
-        " FROM wiki.model_calls WHERE instance_id = %s GROUP BY 1 ORDER BY 2 DESC",
-        (instance_id,),
-    ).fetchall()
+    """A build's model calls in short: totals, and per wiki step. failed: calls not answered
+    when made; never_answered: of those, the ones whose prompt was never answered later
+    either (distinct prompts), which is the work actually missing."""
+    rows = conn.execute(CALLS_SQL, (instance_id,)).fetchall()
     steps = [
         {
             "purpose": r[0],
@@ -101,6 +120,7 @@ def calls_summary(conn, instance_id: str) -> dict:
             "prompt_tokens": int(r[3] or 0),
             "completion_tokens": int(r[4] or 0),
             "seconds": float(r[5] or 0),
+            "never_answered": int(r[9] or 0),
         }
         for r in rows
     ]
@@ -109,6 +129,7 @@ def calls_summary(conn, instance_id: str) -> dict:
     return {
         "calls": sum(s["calls"] for s in steps),
         "failed": sum(s["failed"] for s in steps),
+        "never_answered": sum(s["never_answered"] for s in steps),
         "prompt_tokens": sum(s["prompt_tokens"] for s in steps),
         "completion_tokens": sum(s["completion_tokens"] for s in steps),
         "first": first.isoformat() if first else None,

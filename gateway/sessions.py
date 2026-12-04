@@ -10,6 +10,13 @@ The job is started when the first call arrives and stops by itself after idle_mi
 nothing to do. If it has stopped or failed while calls were waiting (the time limit, a
 cancelled job), the calls are sent again to a new job. A job that fails to start twice in a
 row fails the calls waiting for it, with the job's own error.
+
+WeKnora's calls are shared (4 Dec 2026, "work waiting for the model is never given up"): when
+the model is unavailable the gateway tells WeKnora so (app.py, MODEL_UNAVAILABLE) and WeKnora
+sends the same call again later. A call sent again while the first is still waiting here, or
+answered meanwhile, gets that call's answer rather than a second place in the job's queue,
+so hours of resending never make the GPU do the same work twice. Other callers' calls are
+never shared (someone may ask the same thing twice on purpose).
 """
 
 from __future__ import annotations
@@ -17,6 +24,7 @@ from __future__ import annotations
 import concurrent.futures
 import dataclasses
 import gzip
+import hashlib
 import json
 import secrets
 import threading
@@ -99,6 +107,13 @@ class Settings:
     slurm_check_seconds: float = 120  # how often to ask SLURM whether the job is still there
     login_idle_seconds: float = 1800  # close the Blythe login after this long unused
     timeout_seconds: float = 3600  # a call waits this long at most (a cold start queues)
+    # WeKnora's calls (made with a gateway key) instead hear "model unavailable" after
+    # unavailable_seconds with no job running, or patient_seconds in all, well inside
+    # WeKnora's own 30-minute task limit, and are sent again by WeKnora (4 Dec 2026).
+    unavailable_seconds: float = 90
+    patient_seconds: float = 1200
+    answer_cache_seconds: float = 3 * 3600  # how long a shared call's answer is kept
+    answer_cache_size: int = 5000  # answers can be long: this bounds the memory used
     max_failed_starts: int = 2
     max_errors: int = 3  # Blythe errors in a row before waiting calls are failed
 
@@ -156,6 +171,14 @@ class Call:
     future: concurrent.futures.Future
 
 
+def prompt_key(prompt: dict) -> str:
+    """A short fingerprint of a prompt: the same call sent again has the same key. Recorded
+    with each call (never the prompt itself), so a build can tell a call sent again and
+    answered from one never answered."""
+    text = json.dumps(prompt, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(text.encode()).hexdigest()[:24]
+
+
 def stamp() -> str:
     return datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
 
@@ -189,13 +212,31 @@ class Session:
         self.refreshes: list[tuple[bool, concurrent.futures.Future]] = []  # (start?, reply)
         self.slurm: dict = {}  # what SLURM last said about the job (state, reason)
         self.last_failure: str | None = None  # why the last job failed, if it did
+        self.shared: dict[str, Call] = {}  # prompt key -> a shared call still waiting
+        self.answers: dict[str, tuple[float, dict]] = {}  # prompt key -> (when, answer)
 
     # --- what the web app calls
 
-    def submit(self, prompt: dict) -> concurrent.futures.Future:
+    def submit(self, prompt: dict, share: bool = False) -> concurrent.futures.Future:
+        """Queues a call; its future gets the job's answer. share: the same prompt sent
+        again while this one waits, or within answer_cache_seconds of its answer, gets this
+        call's answer (WeKnora's calls; see the top of this file)."""
         future: concurrent.futures.Future = concurrent.futures.Future()
+        key = prompt_key(prompt) if share else None
         with self.cond:
-            self.queue.append(Call(prompt, future))
+            if key is not None:
+                kept = self.answers.get(key)
+                if kept and self.clock() - kept[0] <= self.settings.answer_cache_seconds:
+                    future.set_result(kept[1])
+                    return future
+                waiting = self.shared.get(key)
+                if waiting is not None and not waiting.future.done():
+                    self.last_used = self.clock()
+                    return waiting.future
+                call = Call(prompt, future)
+                self.shared[key] = call
+                future.add_done_callback(lambda f, key=key, call=call: self._settled(key, call))
+            self.queue.append(Call(prompt, future) if key is None else call)
             self.last_used = self.clock()
             if self.thread is None or not self.thread.is_alive():
                 self.thread = threading.Thread(target=self._loop, daemon=True)
@@ -217,6 +258,29 @@ class Session:
                 self.thread.start()
             self.cond.notify()
         return future.result(timeout=timeout)
+
+    def _settled(self, key: str, call: Call) -> None:
+        """A shared call has its outcome: keep a good answer for a while, forget the rest."""
+        with self.cond:
+            if self.shared.get(key) is call:
+                del self.shared[key]
+            future = call.future
+            if future.cancelled() or future.exception() is not None:
+                return
+            result = future.result()
+            if result.get("error"):
+                return
+            self.answers[key] = (self.clock(), result)
+            if len(self.answers) > self.settings.answer_cache_size:
+                cutoff = self.clock() - self.settings.answer_cache_seconds
+                self.answers = {k: v for k, v in self.answers.items() if v[0] >= cutoff}
+                while len(self.answers) > self.settings.answer_cache_size:
+                    self.answers.pop(next(iter(self.answers)))
+
+    def running(self) -> bool:
+        """Whether the job is up and taking calls (not queued in SLURM, not ended)."""
+        with self.cond:
+            return self.run_id is not None and self.state in ("waiting", "answering")
 
     def status(self) -> dict:
         with self.cond:

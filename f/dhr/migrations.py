@@ -1379,4 +1379,34 @@ BEGIN
 END $$;
 """,
     ),
+    (
+        "019_wiki_repairs",
+        """
+-- O2: no build counts as finished with work missing (4 Dec 2026). When WeKnora gave up on a
+-- review's wiki or knowledge-graph work, or a review has no summary page, check_wiki runs
+-- the review again in WeKnora (f/dhr/O2/completeness.py); one row per review per re-run.
+CREATE TABLE wiki.repairs (
+    instance_id   text NOT NULL REFERENCES wiki.instances ON DELETE CASCADE,
+    round         integer NOT NULL,                -- 1 for the first re-run of the build
+    doc_id        text NOT NULL,
+    knowledge_id  text,
+    reasons       jsonb NOT NULL DEFAULT '[]',     -- why it was run again, in words
+    at            timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (instance_id, round, doc_id)
+);
+
+-- A fingerprint of each call's prompt (the gateway's, never the prompt itself): a call sent
+-- again after "model unavailable" has the same one, so a build can tell a call answered
+-- the second time from one never answered.
+ALTER TABLE wiki.model_calls ADD COLUMN prompt text;
+CREATE INDEX ON wiki.model_calls (instance_id, prompt);
+
+DO $$
+BEGIN
+    IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'wiki_agent') THEN
+        GRANT SELECT ON wiki.repairs TO wiki_agent;
+    END IF;
+END $$;
+""",
+    ),
 ]

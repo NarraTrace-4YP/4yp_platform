@@ -41,8 +41,22 @@ index 57f7733..107cea0 100644
    ]
  }`
  
+diff --git a/internal/application/service/knowledge_process.go b/internal/application/service/knowledge_process.go
+index b675cdf..a29c8bc 100644
+--- a/internal/application/service/knowledge_process.go
++++ b/internal/application/service/knowledge_process.go
+@@ -4502,6 +4502,9 @@ func isLikelyRateLimitError(err error) bool {
+ 	if err == nil {
+ 		return false
+ 	}
++	if types.IsModelUnavailable(err) {
++		return true // NarraTrace: back off the same way while the model is unavailable
++	}
+ 	msg := strings.ToLower(err.Error())
+ 	for _, needle := range []string{"rate limit", "ratelimit", "429", "too many requests", "quota"} {
+ 		if strings.Contains(msg, needle) {
 diff --git a/internal/application/service/wiki_ingest.go b/internal/application/service/wiki_ingest.go
-index 9445a62..8861d62 100644
+index 9445a62..633c8c2 100644
 --- a/internal/application/service/wiki_ingest.go
 +++ b/internal/application/service/wiki_ingest.go
 @@ -38,8 +38,8 @@ import (
@@ -56,11 +70,73 @@ index 9445a62..8861d62 100644
  
  	// --- Phase 3: concurrent per-KB batches (standard/Redis mode) ---------
  	//
+@@ -367,6 +367,10 @@ type WikiPendingOp struct {
+ 	// dbID is set by peekPendingList from task_pending_ops.id. Zero in
+ 	// constructions made outside the queue (e.g. legacy tests).
+ 	dbID int64 `json:"-"`
++
++	// modelUnavailable: this attempt failed only because the model was unavailable
++	// (NarraTrace, wiki_narratrace.go section 3). Such a failure uses none of the retry budget.
++	modelUnavailable bool `json:"-"`
+ }
+ 
+ // wikiIngestService handles the LLM-powered wiki generation pipeline.
+@@ -1335,6 +1339,13 @@ func (s *wikiIngestService) requeueFailedOps(ctx context.Context, payload WikiIn
+ 			// retry against.
+ 			continue
+ 		}
++		if op.modelUnavailable {
++			// NarraTrace (wiki_narratrace.go, section 3): keep the row with its fail_count unchanged.
++			if err := s.releaseForModel(ctx, op); err != nil {
++				settleErrs = append(settleErrs, err)
++			}
++			continue
++		}
+ 		count, err := s.pendingRepo.IncrFailCount(ctx, op.dbID)
+ 		if err != nil {
+ 			logger.Warnf(ctx, "wiki ingest: failed to increment fail count for %s (id=%d): %v", op.KnowledgeID, op.dbID, err)
 diff --git a/internal/application/service/wiki_ingest_batch.go b/internal/application/service/wiki_ingest_batch.go
-index edf2008..6d8a516 100644
+index edf2008..b249bc9 100644
 --- a/internal/application/service/wiki_ingest_batch.go
 +++ b/internal/application/service/wiki_ingest_batch.go
-@@ -1222,7 +1222,8 @@ func (s *wikiIngestService) ProcessWikiFinalize(ctx context.Context, t *asynq.Ta
+@@ -628,6 +628,7 @@ func (s *wikiIngestService) ProcessWikiIngest(ctx context.Context, t *asynq.Task
+ 			if err != nil {
+ 				mapMu.Lock()
+ 				ingestFailed++
++				op.modelUnavailable = types.IsModelUnavailable(err) // NarraTrace: wiki_narratrace.go, section 3
+ 				failedOps = append(failedOps, op)
+ 				if isLikelyRateLimitError(err) {
+ 					rateLimited = true
+@@ -711,6 +712,8 @@ func (s *wikiIngestService) ProcessWikiIngest(ctx context.Context, t *asynq.Task
+ 	// reduce). requeueFailedOps' fail_count budget bounds the retries and
+ 	// dead-letters a document whose slug fails/stays hot permanently.
+ 	unappliedSlugKIDs := make(map[string]struct{})
++	// NarraTrace: documents whose slug failed only because the model was unavailable.
++	unavailableSlugKIDs := make(map[string]struct{})
+ 	// collectUnapplied records every knowledge_id backing a slug we failed
+ 	// to apply. Caller holds no lock; it takes reduceMu itself.
+ 	collectUnapplied := func(updates []SlugUpdate) {
+@@ -794,6 +797,11 @@ func (s *wikiIngestService) ProcessWikiIngest(ctx context.Context, t *asynq.Task
+ 				// instead of silently dropping the row at trim time.
+ 				logger.Warnf(reduceCtx, "wiki ingest: reduce failed for slug %s: %v", slug, reduceErr)
+ 				collectUnapplied(updates)
++				if types.IsModelUnavailable(reduceErr) {
++					reduceMu.Lock()
++					markModelUnavailable(unavailableSlugKIDs, updates)
++					reduceMu.Unlock()
++				}
+ 				if isLikelyRateLimitError(reduceErr) {
+ 					reduceMu.Lock()
+ 					rateLimited = true
+@@ -982,6 +990,7 @@ func (s *wikiIngestService) ProcessWikiIngest(ctx context.Context, t *asynq.Task
+ 			if _, already := failedKIDs[op.KnowledgeID]; already {
+ 				continue
+ 			}
++			_, op.modelUnavailable = unavailableSlugKIDs[op.KnowledgeID]
+ 			failedOps = append(failedOps, op)
+ 			failedKIDs[op.KnowledgeID] = struct{}{}
+ 		}
+@@ -1222,7 +1231,8 @@ func (s *wikiIngestService) ProcessWikiFinalize(ctx context.Context, t *asynq.Ta
  
  	if len(affectedSlugs) > 0 {
  		s.cleanDeadLinks(ctx, payload.KnowledgeBaseID, affectedSlugs, batchCtx)
@@ -70,7 +146,7 @@ index edf2008..6d8a516 100644
  	}
  
  	// A retract may leave one or more generated folders empty. Do not prune
-@@ -1379,8 +1380,8 @@ func (s *wikiIngestService) mapOneDocument(
+@@ -1379,8 +1389,8 @@ func (s *wikiIngestService) mapOneDocument(
  		chunks,
  	)
  	rawRuneCount := len([]rune(content))
@@ -101,20 +177,24 @@ index 0eb678f..ccc5663 100644
  	// this similarity are always included regardless of the top-K cap.
 diff --git a/internal/application/service/wiki_narratrace.go b/internal/application/service/wiki_narratrace.go
 new file mode 100644
-index 0000000..fdd094e
+index 0000000..ef7c273
 --- /dev/null
 +++ b/internal/application/service/wiki_narratrace.go
-@@ -0,0 +1,155 @@
+@@ -0,0 +1,193 @@
 +package service
 +
-+// NarraTrace changes to WeKnora v0.9.0 (1 Dec 2026). Kept in this one file where possible,
-+// so the patch is easy to carry to a new WeKnora version. Each change says the problem, why
-+// it matters, and the fix. The patch also edits wiki_ingest.go (the constant below is now a
-+// variable), wiki_ingest_batch.go (calls injectCrossLinksWholeWiki), wiki_ingest_dedup.go
-+// (dedupCandidateTopK) and the folder-planning prompt's examples (English).
++// NarraTrace changes to WeKnora v0.9.0 (1 and 4 Dec 2026). Kept in this one file where
++// possible, so the patch is easy to carry to a new WeKnora version. Each change says the
++// problem, why it matters, and the fix. The patch also edits wiki_ingest.go (the constant
++// below is now a variable; requeueFailedOps), wiki_ingest_batch.go (calls
++// injectCrossLinksWholeWiki; notes model-unavailable failures), wiki_ingest_dedup.go
++// (dedupCandidateTopK), knowledge_process.go (isLikelyRateLimitError), the folder-planning
++// prompt's examples (English), and adds internal/types/narratrace_model_unavailable.go and
++// internal/router/narratrace_task.go (with the asynq server's IsFailure in task.go).
 +
 +import (
 +	"context"
++	"fmt"
 +	"os"
 +	"strconv"
 +	"strings"
@@ -260,17 +340,56 @@ index 0000000..fdd094e
 +			linkedBatch, linkedOthers)
 +	}
 +}
++
++// ── 3. Work waiting for the model is never given up (4 Dec 2026) ─────────
++//
++// Problem: a document's wiki step had 5 retries about 30 s apart; after that WeKnora dropped
++// it (task_dead_letters) and still counted the document as done. Why: our model's GPU can be
++// unavailable for hours, so during the 2-3 Dec outage 31 of 100 reviews got no wiki pages at
++// all. Fix: a failure that types.IsModelUnavailable recognises is put back in the queue with
++// its fail_count unchanged (requeueFailedOps → releaseForModel), and the next batch backs off
++// like a rate limit (isLikelyRateLimitError). Knowledge-graph, summary and other asynq tasks
++// get the same treatment in internal/router/narratrace_task.go.
++
++// markModelUnavailable records the documents behind slug updates that failed because the
++// model was unavailable. The caller holds the lock guarding into.
++func markModelUnavailable(into map[string]struct{}, updates []SlugUpdate) {
++	for _, u := range updates {
++		if u.KnowledgeID != "" {
++			into[u.KnowledgeID] = struct{}{}
++		}
++	}
++}
++
++// releaseForModel puts a document op back in the queue without using its retry budget.
++func (s *wikiIngestService) releaseForModel(ctx context.Context, op WikiPendingOp) error {
++	logger.Infof(ctx, "wiki ingest: model unavailable for %s (%s); kept for retry without using a retry",
++		op.KnowledgeID, op.DocTitle)
++	if op.dbID == 0 {
++		return nil
++	}
++	if err := s.pendingRepo.ReleaseByIDs(ctx, []int64{op.dbID}); err != nil {
++		logger.Warnf(ctx, "wiki ingest: failed to release op id=%d for retry: %v", op.dbID, err)
++		return fmt.Errorf("release model-unavailable op id=%d: %w", op.dbID, err)
++	}
++	return nil
++}
 diff --git a/internal/application/service/wiki_narratrace_test.go b/internal/application/service/wiki_narratrace_test.go
 new file mode 100644
-index 0000000..543c5cb
+index 0000000..1576b88
 --- /dev/null
 +++ b/internal/application/service/wiki_narratrace_test.go
-@@ -0,0 +1,39 @@
+@@ -0,0 +1,122 @@
 +package service
 +
 +import (
++	"context"
++	"errors"
++	"fmt"
 +	"strings"
 +	"testing"
++
++	"github.com/Tencent/WeKnora/internal/types"
 +)
 +
 +// NarraTrace: WEKNORA_WIKI_MAX_CONTENT_CHARS sets how much of a document the wiki reads.
@@ -304,4 +423,217 @@ index 0000000..543c5cb
 +	if want := "[[entity/marac|Multi-Agency Risk Assessment Conference]]"; !strings.Contains(got, want) {
 +		t.Fatalf("got %q, want it to contain %q", got, want)
 +	}
++}
++
++// NarraTrace (4 Dec 2026): a wiki op that failed because the model was unavailable goes
++// back in the queue without using its retry budget; any other failure still counts.
++type wikiPendingRepoCountingCalls struct {
++	wikiPendingRepoForCleanupTest
++	incrCalls, releaseCalls, deleteCalls int
++}
++
++func (r *wikiPendingRepoCountingCalls) IncrFailCount(ctx context.Context, id int64) (int, error) {
++	r.incrCalls++
++	return r.wikiPendingRepoForCleanupTest.IncrFailCount(ctx, id)
++}
++
++func (r *wikiPendingRepoCountingCalls) ReleaseByIDs(ctx context.Context, ids []int64) error {
++	r.releaseCalls++
++	return r.wikiPendingRepoForCleanupTest.ReleaseByIDs(ctx, ids)
++}
++
++func (r *wikiPendingRepoCountingCalls) DeleteByIDs(ctx context.Context, ids []int64) error {
++	r.deleteCalls++
++	return r.wikiPendingRepoForCleanupTest.DeleteByIDs(ctx, ids)
++}
++
++func TestModelUnavailableWikiOpKeepsItsRetries(t *testing.T) {
++	// fail_count already past the limit: a counted failure would be dead-lettered.
++	repo := &wikiPendingRepoCountingCalls{}
++	repo.incrCount = wikiMaxFailRetries + 1
++	svc := &wikiIngestService{pendingRepo: repo}
++	op := WikiPendingOp{Op: WikiOpIngest, KnowledgeID: "k1", DocTitle: "doc", dbID: 7, modelUnavailable: true}
++	if err := svc.requeueFailedOps(context.Background(), WikiIngestPayload{}, []WikiPendingOp{op}); err != nil {
++		t.Fatalf("requeueFailedOps: %v", err)
++	}
++	if repo.incrCalls != 0 || repo.deleteCalls != 0 || repo.releaseCalls != 1 {
++		t.Fatalf("incr=%d delete=%d release=%d, want 0, 0, 1", repo.incrCalls, repo.deleteCalls, repo.releaseCalls)
++	}
++}
++
++func TestOtherWikiFailureStillUsesARetry(t *testing.T) {
++	repo := &wikiPendingRepoCountingCalls{}
++	repo.incrCount = 1
++	svc := &wikiIngestService{pendingRepo: repo}
++	op := WikiPendingOp{Op: WikiOpIngest, KnowledgeID: "k1", DocTitle: "doc", dbID: 7}
++	if err := svc.requeueFailedOps(context.Background(), WikiIngestPayload{}, []WikiPendingOp{op}); err != nil {
++		t.Fatalf("requeueFailedOps: %v", err)
++	}
++	if repo.incrCalls != 1 || repo.releaseCalls != 1 {
++		t.Fatalf("incr=%d release=%d, want 1 and 1", repo.incrCalls, repo.releaseCalls)
++	}
++}
++
++func TestModelUnavailableIsRecognisedThroughWraps(t *testing.T) {
++	body := `{"error":{"message":"The model is unavailable (narratrace_model_unavailable): waiting for a GPU","code":"narratrace_model_unavailable"}}`
++	httpErr := fmt.Errorf("API request failed with status 503: %s", body)
++	wrapped := fmt.Errorf("create chat completion: %w", httpErr)
++	flattened := fmt.Errorf("graph extraction stopped: %v", wrapped)
++	for _, err := range []error{httpErr, wrapped, flattened, fmt.Errorf("x: %w", types.ErrModelUnavailable)} {
++		if !types.IsModelUnavailable(err) {
++			t.Errorf("not recognised: %v", err)
++		}
++		if !isLikelyRateLimitError(err) {
++			t.Errorf("no back-off for: %v", err)
++		}
++	}
++	for _, err := range []error{nil, errors.New("API request failed with status 400: prompt too long"),
++		context.DeadlineExceeded} {
++		if types.IsModelUnavailable(err) {
++			t.Errorf("wrongly recognised: %v", err)
++		}
++	}
++}
++
++func TestModelUnavailableSlugsAreMarked(t *testing.T) {
++	into := map[string]struct{}{}
++	markModelUnavailable(into, []SlugUpdate{{KnowledgeID: "a"}, {KnowledgeID: ""}, {KnowledgeID: "b"}})
++	if len(into) != 2 {
++		t.Fatalf("got %v, want a and b", into)
++	}
++}
+diff --git a/internal/router/narratrace_task.go b/internal/router/narratrace_task.go
+new file mode 100644
+index 0000000..4e5adc2
+--- /dev/null
++++ b/internal/router/narratrace_task.go
+@@ -0,0 +1,27 @@
++package router
++
++// NarraTrace change to WeKnora v0.9.0 (4 Dec 2026): a task that failed only because the model
++// was unavailable keeps its retry budget (types.IsModelUnavailable says why).
++//
++// asynq archives a task (task_dead_letters, document counted as done) once its retry count
++// reaches MaxRetry. isTaskFailure tells asynq such an error is not a failure, so the retry
++// count stays where it was: the task is tried again after modelUnavailableRetryDelay, for
++// as long as the model stays unavailable. The dead-letter middleware and the per-document
++// "enrichment finished" counter read the same retry count, so neither treats the attempt as
++// final either. Any other error still counts, so a task that really fails still ends.
++
++import (
++	"time"
++
++	"github.com/Tencent/WeKnora/internal/types"
++)
++
++// modelUnavailableRetryDelay spaces the retries while the model is unavailable. The gateway
++// only says so after waiting a while itself (gateway/sessions.py, unavailable_seconds), so
++// this is added to that wait.
++const modelUnavailableRetryDelay = 60 * time.Second
++
++// isTaskFailure is asynq.Config.IsFailure: false for "the model was unavailable".
++func isTaskFailure(err error) bool {
++	return !types.IsModelUnavailable(err)
++}
+diff --git a/internal/router/narratrace_task_test.go b/internal/router/narratrace_task_test.go
+new file mode 100644
+index 0000000..485a533
+--- /dev/null
++++ b/internal/router/narratrace_task_test.go
+@@ -0,0 +1,27 @@
++package router
++
++import (
++	"errors"
++	"fmt"
++	"testing"
++
++	"github.com/Tencent/WeKnora/internal/types"
++)
++
++// NarraTrace (4 Dec 2026): "the model was unavailable" never uses a task's retry budget.
++func TestModelUnavailableIsNotATaskFailure(t *testing.T) {
++	unavailable := fmt.Errorf("create chat completion: API request failed with status 503: %s",
++		`{"error":{"code":"narratrace_model_unavailable"}}`)
++	if isTaskFailure(unavailable) {
++		t.Error("model unavailable counted as a failure")
++	}
++	if got := asynqRetryDelayFunc(0, unavailable, nil); got != modelUnavailableRetryDelay {
++		t.Errorf("retry delay %v, want %v", got, modelUnavailableRetryDelay)
++	}
++	if !isTaskFailure(errors.New("API request failed with status 400: prompt too long")) {
++		t.Error("a real error isn't counted")
++	}
++	if !isTaskFailure(fmt.Errorf("x: %w", errors.New("boom"))) || isTaskFailure(types.ErrModelUnavailable) {
++		t.Error("wrapped errors misread")
++	}
++}
+diff --git a/internal/router/task.go b/internal/router/task.go
+index b2fdffb..1eb7299 100644
+--- a/internal/router/task.go
++++ b/internal/router/task.go
+@@ -120,6 +120,9 @@ const wikiIngestRetryDelay = 15 * time.Second
+ // progress for 7–10 minutes while the orphan lock expires AND the retry
+ // schedule catches up.
+ func asynqRetryDelayFunc(n int, e error, t *asynq.Task) time.Duration {
++	if types.IsModelUnavailable(e) {
++		return modelUnavailableRetryDelay // NarraTrace: see narratrace_task.go
++	}
+ 	if errors.Is(e, service.ErrWikiIngestConcurrent) {
+ 		return wikiIngestRetryDelay
+ 	}
+@@ -142,6 +145,7 @@ func newAsynqServer(concurrency int, queues map[string]int) *asynq.Server {
+ 			Concurrency:    concurrency,
+ 			Queues:         queues,
+ 			RetryDelayFunc: asynqRetryDelayFunc,
++			IsFailure:      isTaskFailure, // NarraTrace: see narratrace_task.go
+ 		},
+ 	)
+ }
+diff --git a/internal/types/narratrace_model_unavailable.go b/internal/types/narratrace_model_unavailable.go
+new file mode 100644
+index 0000000..a98d534
+--- /dev/null
++++ b/internal/types/narratrace_model_unavailable.go
+@@ -0,0 +1,41 @@
++package types
++
++// NarraTrace change to WeKnora v0.9.0 (4 Dec 2026): work waiting for the model is never
++// given up.
++//
++// Problem: every LLM-backed task has a small retry budget (a knowledge-graph chunk gets 4
++// attempts, a document's wiki step 6 quick tries about 30 s apart), after which WeKnora drops
++// the work, records it only in task_dead_letters and still counts the document as done. Our
++// model runs on a university GPU cluster through the NarraTrace gateway, and a GPU can be
++// unavailable for many hours (2-3 Dec 2026: 15 hours). Why it matters: one build lost the
++// wiki pages of 31 of its 100 reviews and part of its knowledge graph that way, while
++// reporting success. Fix: the gateway marks an answer it could not give because the model
++// was unavailable (no GPU yet, the job on the cluster ended, or the cluster unreachable)
++// with ModelUnavailableMarker. Such an error is never counted against a retry budget: the
++// work waits and is tried again until the model answers. Real model errors (a refused or
++// malformed request, a prompt too long) keep WeKnora's normal limits.
++
++import (
++	"errors"
++	"strings"
++)
++
++// ModelUnavailableMarker is in the body of the gateway's 503 reply (gateway/app.py,
++// MODEL_UNAVAILABLE), so it reaches every error message that wraps the HTTP error.
++const ModelUnavailableMarker = "narratrace_model_unavailable"
++
++// ErrModelUnavailable can be wrapped by code that knows the model is unavailable.
++var ErrModelUnavailable = errors.New(ModelUnavailableMarker)
++
++// IsModelUnavailable reports whether err (or anything it wraps) says the model could not be
++// reached, rather than that it answered badly. Matching the text keeps it working across
++// every wrap (%w or %v) between the HTTP client and the task handler.
++func IsModelUnavailable(err error) bool {
++	if err == nil {
++		return false
++	}
++	if errors.Is(err, ErrModelUnavailable) {
++		return true
++	}
++	return strings.Contains(err.Error(), ModelUnavailableMarker)
 +}

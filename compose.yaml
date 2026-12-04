@@ -273,7 +273,7 @@ services:
     # Tencent's v0.9.0 with our patch compiled in (server/weknora-app: Dockerfile, README.md,
     # narratrace.patch). The first build after merging takes a while; later ones are cached.
     build: ./server/weknora-app
-    image: narratrace/weknora-app:v0.9.0-nt1
+    image: narratrace/weknora-app:v0.9.0-nt2
     restart: unless-stopped
     environment:
       GIN_MODE: release
