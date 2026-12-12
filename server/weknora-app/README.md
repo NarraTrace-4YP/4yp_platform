@@ -46,6 +46,17 @@ problem, why it matters and the fix.
    keep Tencent's limits. `internal/types/narratrace_model_unavailable.go` recognises the
    marker. As a second safety net the pipeline itself runs a review again if it is still
    missing work when WeKnora goes quiet (`f/dhr/O2/completeness.py`).
+6. **An unreachable gateway is an unavailable model** (12 Dec 2026). When the LLM gateway
+   restarted, every call in flight failed with a refused or cut connection, and those
+   counted against the task's retries like real failures. A call that never got a whole
+   answer from `llm-gateway:8000` (WeKnora's "send request: ..." or "read response: ...")
+   now counts as "model unavailable" too (`internal/types/narratrace_model_unavailable.go`).
+7. **A summary is never given up while the model is unavailable** (12 Dec 2026). A summary
+   task whose retries were already used up by other failures took its "model unavailable"
+   attempt as its last, and the review's summary fell back to its first chunk (47 reviews in
+   the DHRC-100 build). Such an attempt now hands the summary to a fresh task a minute later,
+   leaving the review's "finalizing" count to that task, so the review is counted done once,
+   when its summary is (`wiki_narratrace.go` section 4, `knowledge_process.go`).
 
 ## Checks
 

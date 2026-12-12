@@ -212,7 +212,10 @@ services:
       - "127.0.0.1:${LLM_GATEWAY_HOST_PORT:-8100}:8000"
     volumes:
       - llm-gateway-data:/data
-    mem_limit: 512m
+    # 1 GB (12 Dec 2026; was 512 MB): thousands of WeKnora calls can wait for a GPU at once.
+    # The gateway also keeps its Blythe job in /data/sessions, so a restart no longer
+    # submits a second job (gateway/sessions.py).
+    mem_limit: 1g
     depends_on:
       - windmill-server
 
@@ -273,7 +276,7 @@ services:
     # Tencent's v0.9.0 with our patch compiled in (server/weknora-app: Dockerfile, README.md,
     # narratrace.patch). The first build after merging takes a while; later ones are cached.
     build: ./server/weknora-app
-    image: narratrace/weknora-app:v0.9.0-nt2
+    image: narratrace/weknora-app:v0.9.0-nt3
     restart: unless-stopped
     environment:
       GIN_MODE: release

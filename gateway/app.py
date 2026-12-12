@@ -29,11 +29,13 @@ http://llm-gateway:8000/v1, and from a laptop through an SSH tunnel to 127.0.0.1
 from __future__ import annotations
 
 import asyncio
+import collections
 import concurrent.futures
 import dataclasses
 import hashlib
 import json
 import os
+import re
 import secrets
 import threading
 import time
@@ -125,6 +127,11 @@ class Gateway:
         self.login_locks: dict[str, threading.Lock] = {}
         # connect(user, token) -> a connected Blythe login; replaced in the tests
         self.connect = connect or self._connect
+        # Running totals of usage.jsonl per person, and how far into the file they count
+        # (12 Dec 2026: see usage()).
+        self.totals: dict[str, dict] = {}
+        self.totals_read = 0
+        self.totals_lock = threading.Lock()  # not self.lock: calls must not wait on a read
 
     def _connect(self, user: str, token: str):
         account = load_account(user, self.variable_reader(user, token))
@@ -175,8 +182,13 @@ class Gateway:
         with self.lock:
             session = self.sessions.get((user, model))
             if session is None:
+                name = re.sub(r"[^A-Za-z0-9_.-]", "_", f"{user}__{model}")
                 session = Session(
-                    user, lambda: self._login(user, session), self.settings, model=model
+                    user,
+                    lambda: self._login(user, session),
+                    self.settings,
+                    model=model,
+                    state_file=self.data / "sessions" / f"{name}.json",
                 )
                 self.sessions[(user, model)] = session
             session.token = token  # the newest, for logging in again later
@@ -187,6 +199,31 @@ class Gateway:
         with self.lock, open(self.data / "usage.jsonl", "a", encoding="utf-8") as f:
             f.write(json.dumps(entry) + "\n")
 
+    # Reading the call history (12 Dec 2026). Problem: calls() and usage() read the whole of
+    # usage.jsonl into memory at every request, and check_wiki asks for both every 5 minutes.
+    # By 9 Dec the DHRC-100 build had written 260,000+ lines (every "model unavailable"
+    # answer to WeKnora's resent calls is one), so each read needed more than the gateway's
+    # 512 MB: it was killed and restarted 20 times, and each restart forgot its Blythe job
+    # (sessions.py). Solution: the file is read a line at a time, calls() keeps only the
+    # newest `limit` matches, and usage() keeps running totals, reading only what was added
+    # since it last looked.
+
+    def _lines(self, start: int = 0):
+        """(line, offset after it) for each whole line of usage.jsonl from byte `start`."""
+        path = self.data / "usage.jsonl"
+        if not path.exists():
+            return
+        with open(path, "rb") as f:
+            f.seek(start)
+            while True:
+                raw = f.readline()
+                if not raw.endswith(b"\n"):
+                    return  # the end, or a line still being written
+                start += len(raw)
+                line = raw.decode("utf-8").strip()
+                if line:
+                    yield line, start
+
     def calls(
         self,
         user: str,
@@ -196,16 +233,12 @@ class Gateway:
         until: float | None = None,
         limit: int = 5000,
     ) -> list[dict]:
-        """The person's own calls, oldest first, from usage.jsonl. A call recorded before
-        29 Nov 2026 has no id, build, purpose or status: it gets an id made from its line,
-        status "ok" (only answered calls were recorded then) and purpose "unknown"."""
-        found = []
-        path = self.data / "usage.jsonl"
-        if not path.exists():
-            return found
-        for line in path.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
+        """The person's own calls, oldest first, from usage.jsonl (the newest `limit` that
+        match; all of them if limit is 0). A call recorded before 29 Nov 2026 has no id,
+        build, purpose or status: it gets an id made from its line, status "ok" (only answered
+        calls were recorded then) and purpose "unknown"."""
+        found: collections.deque = collections.deque(maxlen=limit or None)
+        for line, _ in self._lines():
             entry = json.loads(line)
             if entry.get("user") != user:
                 continue
@@ -226,18 +259,26 @@ class Gateway:
                     **entry,
                 }
             )
-        return found[-limit:] if limit else found
+        return list(found)
 
     def usage(self, user: str) -> dict:
-        totals = {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0}
-        path = self.data / "usage.jsonl"
-        if path.exists():
-            for line in path.read_text(encoding="utf-8").splitlines():
+        with self.totals_lock:
+            path = self.data / "usage.jsonl"
+            if not path.exists() or path.stat().st_size < self.totals_read:
+                self.totals, self.totals_read = {}, 0  # the file was removed or replaced
+            for line, end in self._lines(self.totals_read):
                 entry = json.loads(line)
-                if entry.get("user") == user and entry.get("status", "ok") == "ok":
+                if entry.get("status", "ok") == "ok":
+                    totals = self.totals.setdefault(
+                        entry.get("user"),
+                        {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0},
+                    )
                     totals["calls"] += 1
                     totals["prompt_tokens"] += entry.get("prompt_tokens", 0)
                     totals["completion_tokens"] += entry.get("completion_tokens", 0)
+                self.totals_read = end
+            totals = dict(self.totals.get(user) or {})
+        totals = {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0, **totals}
         return {"user": user, **totals}
 
 
@@ -329,8 +370,8 @@ def create_app(gateway: Gateway | None = None) -> FastAPI:
             return unknown_model(model)
         if refresh:
             return await refreshed(user, token, key, start=False)
-        session = gateway.sessions.get((user, key))
-        return session.status() if session else {"user": user, "model": key, "run_id": None}
+        # The session as kept in memory, or as remembered on disk after a restart.
+        return gateway.session(user, token, key).status()
 
     @app.post("/keys")
     def keys(request: Request):

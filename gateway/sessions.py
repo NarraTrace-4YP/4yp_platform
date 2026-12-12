@@ -17,6 +17,16 @@ sends the same call again later. A call sent again while the first is still wait
 answered meanwhile, gets that call's answer rather than a second place in the job's queue,
 so hours of resending never make the GPU do the same work twice. Other callers' calls are
 never shared (someone may ask the same thing twice on purpose).
+
+The job is remembered on disk (12 Dec 2026). Problem: the session kept its job only in
+memory, so each time the gateway restarted (20 times on 9-11 Dec, when reading its call
+history ran it out of memory) it forgot the job and submitted another, leaving the old one in
+SLURM's queue. The forgotten jobs later got GPUs and answered calls nobody collected, for
+hours, which dragged the account's fair share down, while the job the gateway was waiting on
+sat at the back of the queue; the DHRC-100 build got no answers for three days. Solution: the
+session writes its job to state_file and picks it up again after a restart, and before
+submitting a job it cancels every earlier job of its own that SLURM still lists, so a person
+never has more than one job per model waiting or running.
 """
 
 from __future__ import annotations
@@ -26,11 +36,13 @@ import dataclasses
 import gzip
 import hashlib
 import json
+import os
 import secrets
 import threading
 import time
 import traceback
 from datetime import datetime, timezone
+from pathlib import Path
 
 from .openai_format import RequestError
 
@@ -165,10 +177,22 @@ class Settings:
         return request
 
 
-@dataclasses.dataclass(eq=False)  # each call is itself, even with the same prompt
 class Call:
-    prompt: dict
-    future: concurrent.futures.Future
+    """One call waiting for the model. The prompt is kept compressed (12 Dec 2026): thousands
+    of WeKnora calls can wait for a GPU at once, each with a prompt of up to 300,000
+    characters, and kept as they came they used up the gateway's memory. Each call is itself,
+    even with the same prompt."""
+
+    __slots__ = ("_data", "future")
+
+    def __init__(self, prompt: dict, future: concurrent.futures.Future):
+        text = json.dumps(prompt, ensure_ascii=False, separators=(",", ":"))
+        self._data = gzip.compress(text.encode(), compresslevel=1, mtime=0)
+        self.future = future
+
+    @property
+    def prompt(self) -> dict:
+        return json.loads(gzip.decompress(self._data))
 
 
 def prompt_key(prompt: dict) -> str:
@@ -191,9 +215,16 @@ class Session:
     """connect() returns a connected Blythe login for this person (blythe.Blythe)."""
 
     def __init__(
-        self, user: str, connect, settings: Settings, model: str = "", clock=time.monotonic
+        self,
+        user: str,
+        connect,
+        settings: Settings,
+        model: str = "",
+        clock=time.monotonic,
+        state_file: Path | None = None,
     ):
         self.user, self.connect, self.settings, self.clock = user, connect, settings, clock
+        self.state_file = state_file  # where the job is remembered across restarts
         self.model = model or settings.default_model  # the key in MODELS this job runs
         self.cond = threading.Condition()
         self.queue: list[Call] = []
@@ -214,6 +245,76 @@ class Session:
         self.last_failure: str | None = None  # why the last job failed, if it did
         self.shared: dict[str, Call] = {}  # prompt key -> a shared call still waiting
         self.answers: dict[str, tuple[float, dict]] = {}  # prompt key -> (when, answer)
+        # SLURM jobs this session submitted that may still be queued or running, other than
+        # its current one: cancelled before the next job is submitted.
+        self.earlier_jobs: list[str] = []
+        self._load()
+
+    # --- the job remembered on disk (see the top of this file)
+
+    def _load(self) -> None:
+        if self.state_file is None or not self.state_file.exists():
+            return
+        try:
+            saved = json.loads(self.state_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            log(self.user, f"Couldn't read {self.state_file.name}: {error}")
+            return
+        self.run_id = saved.get("run_id")
+        self.slurm_job_id = saved.get("slurm_job_id")
+        self.offset = int(saved.get("offset") or 0)
+        self.state = saved.get("state")
+        self.earlier_jobs = [str(j) for j in saved.get("earlier_jobs") or []]
+        if self.run_id:
+            log(
+                self.user,
+                f"Picked up {self.run_id} (SLURM job {self.slurm_job_id}, {self.state}) from"
+                " before the gateway restarted",
+            )
+
+    def _save(self) -> None:
+        if self.state_file is None:
+            return
+        saved = {
+            "user": self.user,
+            "model": self.model,
+            "run_id": self.run_id,
+            "slurm_job_id": self.slurm_job_id,
+            "offset": self.offset,
+            "state": self.state,
+            "earlier_jobs": self.earlier_jobs,
+        }
+        try:
+            self.state_file.parent.mkdir(parents=True, exist_ok=True)
+            part = self.state_file.with_suffix(".part")
+            part.write_text(json.dumps(saved), encoding="utf-8")
+            os.replace(part, self.state_file)
+        except OSError as error:
+            log(self.user, f"Couldn't save {self.state_file.name}: {error}")
+
+    def _forget_job(self) -> None:
+        """The current job has ended (or is being replaced): no current job any more."""
+        if self.slurm_job_id and self.slurm_job_id not in self.earlier_jobs:
+            self.earlier_jobs.append(self.slurm_job_id)
+        self.run_id, self.slurm_job_id, self.state = None, None, None
+        self._save()
+
+    def _cancel_earlier_jobs(self, b) -> None:
+        """Cancels this session's earlier jobs that SLURM still lists (queued or running):
+        nothing collects their answers. A job SLURM reports finished is dropped from the list."""
+        if self.slurm_job_id and self.slurm_job_id not in self.earlier_jobs:
+            self.earlier_jobs.append(self.slurm_job_id)
+        left = []
+        for job_id in self.earlier_jobs:
+            try:
+                if b.job_state(job_id).get("finished"):
+                    continue
+                b.cancel(job_id)
+                log(self.user, f"Cancelled SLURM job {job_id}: replaced by a new job")
+            except Exception as error:  # noqa: BLE001 - kept, and tried again next time
+                log(self.user, f"Couldn't cancel SLURM job {job_id}: {error}")
+                left.append(job_id)
+        self.earlier_jobs = left[-20:]
 
     # --- what the web app calls
 
@@ -360,7 +461,7 @@ class Session:
                     if self.state in ("stopped", "failed") or self.slurm.get("finished"):
                         log(self.user, f"{self.run_id} has ended ({self.state}, {self.slurm})")
                         if not self.sent:
-                            self.run_id, self.slurm_job_id, self.state = None, None, None
+                            self._forget_job()
             if any(start for start, _ in refreshes) and self.run_id is None:
                 self._start_server(b)
                 self.slurm = {"state": "PENDING", "reason": "just submitted"}
@@ -418,6 +519,7 @@ class Session:
         return self.blythe
 
     def _start_server(self, b) -> None:
+        self._cancel_earlier_jobs(b)
         run_id = f"gw-{stamp()}-{secrets.token_hex(2)}"
         submitted = b.start_server(
             run_id,
@@ -428,6 +530,7 @@ class Session:
         self.run_id, self.slurm_job_id = run_id, submitted["slurm_job_id"]
         self.offset, self.state = 0, "submitted"
         self.last_slurm_check = self.clock()
+        self._save()
         log(
             self.user,
             f"Started llm_serve ({self.model}) as SLURM job {self.slurm_job_id} in {run_id}",
@@ -446,6 +549,13 @@ class Session:
             if "stopped or been asked to stop" not in str(error):
                 raise
             log(self.user, f"{self.run_id} has stopped; starting a new job")
+            # Calls sent to the old job are only collected from the current one: send them
+            # again to the new job, or they (and every call sharing them) would wait forever.
+            with self.cond:
+                earlier = [c for calls in self.sent.values() for c in calls]
+                self.sent = {}
+                self.queue[:0] = [c for c in earlier if not c.future.done()]
+            self._forget_job()
             self._start_server(b)
             b.add_request(self.run_id, request_id, gzip.compress(data.encode(), mtime=0))
         with self.cond:
@@ -455,9 +565,12 @@ class Session:
     def _check(self) -> None:
         b = self._login()
         seen = b.events(self.run_id, self.offset)
+        before = (self.offset, self.state)
         self.offset = seen["offset"]
         status = seen["status"] or {}
         self.state = status.get("state") or self.state
+        if (self.offset, self.state) != before:
+            self._save()
         for event in seen["events"]:
             with self.cond:
                 calls = self.sent.pop(event.get("request"), None)
@@ -502,7 +615,7 @@ class Session:
         with self.cond:
             waiting = [c for calls in self.sent.values() for c in calls]
             self.sent = {}
-            self.run_id, self.slurm_job_id, self.state = None, None, None
+        self._forget_job()
         if self.failed_starts >= self.settings.max_failed_starts:
             self.failed_starts = 0
             for call in waiting:

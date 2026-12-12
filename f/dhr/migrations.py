@@ -1409,4 +1409,13 @@ BEGIN
 END $$;
 """,
     ),
+    (
+        "020_repairs_redo",
+        """
+-- O2 (12 Dec 2026): what a re-run redid. "review": the whole review, through WeKnora again
+-- from the start; "summary": only WeKnora's summary of it, when that was all that was missing
+-- (f/dhr/O2/completeness.py).
+ALTER TABLE wiki.repairs ADD COLUMN redo text NOT NULL DEFAULT 'review';
+""",
+    ),
 ]
