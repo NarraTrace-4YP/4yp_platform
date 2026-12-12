@@ -499,6 +499,12 @@ class WeKnora:
         uses it for a review whose work WeKnora dropped)."""
         return _data(self.request("POST", f"/knowledge/{knowledge_id}/reparse", json={}))
 
+    def regenerate_summary(self, knowledge_id: str) -> dict:
+        """Makes one document's summary again, leaving its chunks, knowledge graph and wiki
+        pages alone (f/dhr/O2/completeness.py uses it when the summary is all WeKnora gave up
+        on). WeKnora queues it (a summary that already failed is refreshed in the background)."""
+        return _data(self.request("POST", f"/knowledge/{knowledge_id}/regenerate-summary", json={}))
+
     # --- the wiki -----------------------------------------------------------------------
 
     def wiki_stats(self, kb_id: str) -> dict:

@@ -33,6 +33,7 @@ class Account:
         self.paused = False  # jobs don't answer while paused
         self.fail_every_start = None  # an error every new job fails with
         self.queued = False  # new jobs wait in SLURM's queue (no status.json yet)
+        self.cancelled = []  # SLURM jobs cancelled (scancel), in order
 
     def answer(self, prompt):
         said = prompt["messages"][-1].get("content") or ""
@@ -133,6 +134,12 @@ class FakeBlythe:
             "summary": {"n_prompts": len(payload)},
             "results": gzip.compress(lines.encode()),
         }
+
+    def cancel(self, job_id):
+        run = next(r for r in self.account.runs.values() if r["job"] == job_id)
+        run["status"]["state"], run["cancelled"] = "stopped", True
+        self.account.cancelled.append(job_id)
+        return {"exit_status": 0, "stderr": ""}
 
     def job_state(self, job_id):
         run = next(r for r in self.account.runs.values() if r["job"] == job_id)
@@ -901,3 +908,121 @@ def test_other_callers_calls_are_never_shared(setup):
     assert chat(client).status_code == 200
     assert chat(client).status_code == 200
     assert len(all_prompts(accounts["ks0610"])) == 2
+
+
+# --- the job remembered across restarts (12 Dec 2026) ----------------------------------
+
+
+def restarted(gateway, accounts):
+    """A new gateway on the same /data, as after the container is restarted."""
+    from gateway.app import Gateway
+
+    def connect(user, token):
+        accounts[user].logins.append(token)
+        return FakeBlythe(accounts[user])
+
+    fresh = Gateway(gateway.windmill, gateway.settings, gateway.data, connect=connect)
+    return TestClient(create_app(fresh)), fresh
+
+
+def test_a_restarted_gateway_picks_up_its_job_instead_of_submitting_another(setup):
+    """9-11 Dec 2026: 20 restarts left 20 jobs in SLURM, each forgotten by the gateway."""
+    client, accounts, gateway = setup
+    account, headers = accounts["ks0610"], {"Authorization": "Bearer tok-ks"}
+    account.queued = True
+    first = client.post("/start", headers=headers).json()
+    assert first["job_state"] == "submitted"
+
+    client2, gateway2 = restarted(gateway, accounts)
+    try:
+        status = client2.get("/status", headers=headers).json()
+        assert status["run_id"] == first["run_id"]
+        assert status["slurm_job_id"] == first["slurm_job_id"]
+        assert client2.post("/start", headers=headers).json()["run_id"] == first["run_id"]
+        account.runs[first["run_id"]]["status"]["state"] = "waiting"  # SLURM gave it GPUs
+        assert chat(client2).status_code == 200
+        assert len(account.runs) == 1 and account.cancelled == []
+    finally:
+        for session in gateway2.sessions.values():
+            session.close()
+
+
+def test_a_new_job_first_cancels_the_earlier_ones_slurm_still_lists(setup):
+    client, accounts, gateway = setup
+    account, headers = accounts["ks0610"], {"Authorization": "Bearer tok-ks"}
+    account.queued = True
+    older = client.post("/start", headers=headers).json()
+    session = gateway.sessions[("ks0610", MODEL)]
+    # A job submitted before a restart that lost track of it (the state file of the gateway
+    # before this change knew nothing): it is still queued in SLURM.
+    session.earlier_jobs.append(older["slurm_job_id"])
+    session.run_id = session.slurm_job_id = session.state = None
+    session._save()
+
+    client2, gateway2 = restarted(gateway, accounts)
+    try:
+        account.queued = False
+        assert chat(client2).status_code == 200
+        assert account.cancelled == [older["slurm_job_id"]]  # cancelled, never answered
+        assert len(account.runs) == 2
+        # A finished job is just dropped from the list, without a scancel.
+        session2 = gateway2.sessions[("ks0610", MODEL)]
+        (current,) = [r for r in account.runs.values() if not r.get("cancelled")]
+        current["status"]["state"] = "stopped"  # went idle
+        assert chat(client2).status_code == 200
+        assert account.cancelled == [older["slurm_job_id"]]
+        assert session2.earlier_jobs == []
+    finally:
+        for s in gateway2.sessions.values():
+            s.close()
+
+
+def test_the_call_history_is_read_a_line_at_a_time(setup):
+    """check_wiki reads /usage and /calls every 5 minutes; by 9 Dec usage.jsonl had 260,000+
+    lines and reading it whole ran the gateway out of memory."""
+    client, _, gateway = setup
+    headers = {"Authorization": "Bearer tok-ks"}
+    gateway.data.mkdir(parents=True, exist_ok=True)
+    lines = []
+    for n in range(3000):
+        lines.append(
+            {
+                "user": "ks0610" if n % 3 else "rshields2004",
+                "id": f"c{n}",
+                "at": n,
+                "build": "wiki-1" if n % 2 else "wiki-2",
+                "status": "ok" if n % 5 else "unavailable",
+                "prompt_tokens": 10,
+                "completion_tokens": 1,
+            }
+        )
+    (gateway.data / "usage.jsonl").write_text(
+        "".join(json.dumps(e) + "\n" for e in lines), encoding="utf-8"
+    )
+    mine = [e for e in lines if e["user"] == "ks0610"]
+    answered = [e for e in mine if e["status"] == "ok"]
+    usage = client.get("/usage", headers=headers).json()
+    assert usage["calls"] == len(answered) and usage["prompt_tokens"] == 10 * len(answered)
+
+    gateway.record({"user": "ks0610", "id": "new", "at": 5000, "status": "ok", "prompt_tokens": 4})
+    with open(gateway.data / "usage.jsonl", "a", encoding="utf-8") as f:
+        f.write('{"user": "ks0610", "id": "half-writ')  # a line still being written
+    usage = client.get("/usage", headers=headers).json()
+    assert usage["calls"] == len(answered) + 1
+    assert usage["prompt_tokens"] == 10 * len(answered) + 4
+
+    newest = calls(client, build="wiki-1", limit=5)
+    expected = [e["id"] for e in mine if e["build"] == "wiki-1"][-5:]
+    assert [c["id"] for c in newest] == expected
+    assert len(calls(client, limit=0)) == len(mine) + 1
+
+
+def test_a_waiting_call_keeps_its_prompt_compressed():
+    import concurrent.futures
+
+    from gateway.sessions import Call
+
+    prompt = {"messages": [{"role": "user", "content": "the same review text " * 5000}]}
+    call = Call(prompt, concurrent.futures.Future())
+    assert call.prompt == prompt
+    assert len(call._data) < len(json.dumps(prompt)) / 20

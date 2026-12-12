@@ -87,9 +87,14 @@ def dead_letter(conn, task, knowledge_id, when, scope_id="kb1"):
 class FakeWeKnora:
     def __init__(self):
         self.reparsed = []
+        self.summaries = []
 
     def reparse(self, knowledge_id):
         self.reparsed.append(knowledge_id)
+        return {}
+
+    def regenerate_summary(self, knowledge_id):
+        self.summaries.append(knowledge_id)
         return {}
 
 
@@ -196,7 +201,7 @@ def test_check_wiki_runs_reviews_again_before_marking_a_build_built(conn, monkey
     monkeypatch.setattr(check_wiki, "WeKnora", lambda: wk)
     monkeypatch.setattr(check_wiki, "gateway_status", lambda model: {"error": "test"})
     monkeypatch.setattr(check_wiki, "runner", lambda: "me")
-    monkeypatch.setattr(check_wiki, "llm_calls", lambda build: [])
+    monkeypatch.setattr(check_wiki, "llm_calls", lambda build, since=None: [])
     monkeypatch.setattr(check_wiki, "save_wiki", lambda *a, **k: {"pages": 0})
     monkeypatch.setattr(completeness, "weknora_db", lambda: None)
     save_pages(conn, [("R1", "k1"), ("R3", "k3")])  # R2 is missing its summary page
@@ -269,3 +274,92 @@ def test_repair_reruns_a_finished_build_and_leaves_a_complete_one(conn, monkeypa
     with pytest.raises(ValueError, match="only they can repair it"):
         repair_wiki.main("c1")
     assert json.dumps(result)  # the flow's result is plain JSON
+
+
+def test_a_review_missing_only_its_summary_has_only_that_redone(conn):
+    """9 Dec 2026: 76 reviews of a build 99% done were run again from scratch, many for
+    nothing but WeKnora's summary, losing their finished knowledge graph and wiki work."""
+    save_pages(conn, [("R1", "k1"), ("R3", "k3")])  # R2 has no summary page
+    conn.execute("UPDATE wiki.documents SET parse_status = 'completed' WHERE instance_id = 'c1'")
+    now = datetime.now(timezone.utc)
+    dead_letter(conn, "summary:generation", "k1", now)  # R1: only its summary was given up
+    dead_letter(conn, "summary:generation", "k2", now)  # R2: and its wiki pages are missing
+    dead_letter(conn, "summary:generation", "k3", now)  # R3: and part of its graph
+    dead_letter(conn, "chunk:extract", "k3", now)
+    wk = FakeWeKnora()
+    first = completeness.settle(conn, wk, "c1", "kb1", wconn=conn)
+    assert wk.summaries == ["k1"] and wk.reparsed == ["k2", "k3"]
+    assert {r["doc_id"]: r["redo"] for r in first["rerun"]} == {
+        "R1": "summary",
+        "R2": "review",
+        "R3": "review",
+    }
+    rows = dict(
+        conn.execute(
+            "SELECT doc_id, redo FROM wiki.repairs WHERE instance_id = 'c1' AND round = 1"
+        ).fetchall()
+    )
+    assert rows == {"R1": "summary", "R2": "review", "R3": "review"}
+    status = dict(
+        conn.execute(
+            "SELECT doc_id, parse_status FROM wiki.documents WHERE instance_id = 'c1'"
+        ).fetchall()
+    )
+    assert status == {"R1": "completed", "R2": "pending", "R3": "pending"}
+    assert "R1 (summary only: WeKnora gave up on summary:generation" in completeness.describe(
+        first["rerun"]
+    )
+
+
+def test_hours_without_a_model_answer_are_a_warning(conn, monkeypatch):
+    """9-12 Dec 2026: three days without an answer, reported only as "waiting for a GPU"."""
+    from f.dhr.O2.check_wiki import check_wiki
+
+    now = datetime.now(timezone.utc).timestamp()
+    hour = 3600
+    calls = [{"id": "ok1", "at": now - 10 * hour, "status": "ok", "prompt": "p0"}] + [
+        {"id": f"u{n}", "at": now - n * hour, "status": "unavailable", "prompt": f"p{n}"}
+        for n in range(9, -1, -1)
+    ]
+    wiki_store.save_calls(conn, "c1", calls)
+    stall = check_wiki.model_stall(conn, "c1", 6, now)
+    assert stall["hours"] == pytest.approx(10, abs=0.1)
+    assert check_wiki.model_stall(conn, "c1", 12, now) is None  # not that long yet
+    assert check_wiki.model_stall(conn, "c1", 6, now + 2 * hour) is None  # WeKnora stopped asking
+
+    class Fake(FakeWeKnora):
+        shared = True
+
+        def documents(self, kb_id):
+            return [{"id": "k1", "parse_status": "finalizing", "pending_subtasks_count": 3}]
+
+        def wiki_stats(self, kb_id):
+            return {"is_active": True, "pending_tasks": 3}
+
+        def wiki_pages(self, kb_id):
+            return []
+
+    asked = []
+    monkeypatch.setattr(check_wiki, "WeKnora", Fake)
+    monkeypatch.setattr(check_wiki, "gateway_status", lambda model: {"error": "test"})
+    monkeypatch.setattr(check_wiki, "runner", lambda: "me")
+    monkeypatch.setattr(
+        check_wiki, "llm_calls", lambda build, since=None: asked.append(since) or []
+    )
+    monkeypatch.setattr(check_wiki, "save_wiki", lambda *a, **k: {"pages": 0})
+    result = check_wiki.main("c1", stall_hours=6)
+    assert not result["done"] and result["model_stalled"]["hours"] >= 10
+    # Only calls since the last one copied (with a little overlap) are fetched.
+    assert asked == [pytest.approx(now - 600, abs=1)]
+    (note,) = conn.execute(
+        "SELECT status_note FROM wiki.instances WHERE instance_id = 'c1'"
+    ).fetchone()
+    assert note.startswith("WARNING: no model answers for") and "squeue" in note
+
+    # An answer arrives: the warning goes.
+    wiki_store.save_calls(conn, "c1", [{"id": "ok2", "at": now, "status": "ok", "prompt": "p1"}])
+    assert check_wiki.main("c1", stall_hours=6)["model_stalled"] is None
+    (note,) = conn.execute(
+        "SELECT status_note FROM wiki.instances WHERE instance_id = 'c1'"
+    ).fetchone()
+    assert note is None

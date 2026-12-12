@@ -19,7 +19,11 @@ answer). And before a build is marked built, check_wiki asks this module what is
 
 Each such review is run again in WeKnora (POST /knowledge/{id}/reparse, which redoes its
 chunks, knowledge graph and wiki pages), recorded in wiki.repairs, and the build keeps
-building. A review still missing work after MAX_RERUNS re-runs fails the build, saying
+building. Only the summary is redone (POST /knowledge/{id}/regenerate-summary) for a review
+whose only missing work is WeKnora's summary of it (12 Dec 2026): on 9 Dec the DHRC-100 build
+was 99% done when 76 reviews were run again from scratch, many of them for nothing but that
+summary, which threw away their finished knowledge graph and wiki work and sent tens of
+thousands of calls back to a model then waiting days for a GPU. A review still missing work after MAX_RERUNS re-runs fails the build, saying
 which reviews and why, rather than counting it built.
 
 Reading task_dead_letters needs the pipeline's database login to read two tables of
@@ -33,6 +37,10 @@ import json
 from datetime import timezone
 
 MAX_RERUNS = 3  # times one review is run again before the build fails instead
+
+# WeKnora's task for a review's summary (its description; not the wiki's summary page, which
+# the wiki step writes). Work given up on of this kind alone is redone by itself.
+SUMMARY_TASK = "summary:generation"
 
 
 def weknora_db():
@@ -86,13 +94,21 @@ def find_gaps(conn, instance_id: str, kb_id: str, wconn=None) -> dict:
     by_knowledge = {}
     gaps: dict[str, dict] = {}
 
-    def gap(doc_id, knowledge_id, reruns, reason):
+    def gap(doc_id, knowledge_id, reruns, reason, summary_only=False):
         entry = gaps.setdefault(
             doc_id,
-            {"doc_id": doc_id, "knowledge_id": knowledge_id, "reasons": [], "reruns": reruns},
+            {
+                "doc_id": doc_id,
+                "knowledge_id": knowledge_id,
+                "reasons": [],
+                "reruns": reruns,
+                "redo": "summary",
+            },
         )
         if reason not in entry["reasons"]:
             entry["reasons"].append(reason)
+        if not summary_only:
+            entry["redo"] = "review"  # anything but the summary: run the whole review again
 
     for doc_id, knowledge_id, failed, error, created, has_summary, rerun_at, reruns in docs:
         since = rerun_at or created
@@ -129,6 +145,7 @@ def find_gaps(conn, instance_id: str, kb_id: str, wconn=None) -> dict:
                 letter["knowledge_id"],
                 reruns,
                 f"WeKnora gave up on {letter['task_type']}: {(letter['error'] or '?')[:160]}",
+                summary_only=letter["task_type"] == SUMMARY_TASK,
             )
     return {
         "reviews": sorted(gaps.values(), key=lambda g: g["doc_id"]),
@@ -138,7 +155,9 @@ def find_gaps(conn, instance_id: str, kb_id: str, wconn=None) -> dict:
 
 
 def rerun(conn, wk, instance_id: str, reviews: list[dict]) -> int:
-    """Runs each review again in WeKnora and records it in wiki.repairs. Returns the round."""
+    """Runs each review again in WeKnora and records it in wiki.repairs. Returns the round.
+    A review with review["redo"] == "summary" only has its summary made again; any other is
+    run through WeKnora again from the start."""
     (last,) = conn.execute(
         "SELECT coalesce(max(round), 0) FROM wiki.repairs WHERE instance_id = %s",
         (instance_id,),
@@ -147,23 +166,29 @@ def rerun(conn, wk, instance_id: str, reviews: list[dict]) -> int:
     for review in reviews:
         if not review["knowledge_id"]:
             continue
-        wk.reparse(review["knowledge_id"])
+        summary_only = review.get("redo") == "summary"
+        if summary_only:
+            wk.regenerate_summary(review["knowledge_id"])
+        else:
+            wk.reparse(review["knowledge_id"])
         conn.execute(
-            "INSERT INTO wiki.repairs (instance_id, round, doc_id, knowledge_id, reasons)"
-            " VALUES (%s, %s, %s, %s, %s) ON CONFLICT DO NOTHING",
+            "INSERT INTO wiki.repairs (instance_id, round, doc_id, knowledge_id, reasons, redo)"
+            " VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING",
             (
                 instance_id,
                 round_,
                 review["doc_id"],
                 review["knowledge_id"],
                 json.dumps(review["reasons"]),
+                review.get("redo") or "review",
             ),
         )
-        conn.execute(
-            "UPDATE wiki.documents SET parse_status = 'pending', error_message = NULL"
-            " WHERE instance_id = %s AND doc_id = %s",
-            (instance_id, review["doc_id"]),
-        )
+        if not summary_only:
+            conn.execute(
+                "UPDATE wiki.documents SET parse_status = 'pending', error_message = NULL"
+                " WHERE instance_id = %s AND doc_id = %s",
+                (instance_id, review["doc_id"]),
+            )
     return round_
 
 
@@ -202,6 +227,10 @@ def settle(
 
 def describe(reviews: list[dict], limit: int = 5) -> str:
     """'Maria - Norfolk ... (no summary page in the wiki); ...' for a status note."""
-    shown = [f"{r['doc_id']} ({'; '.join(r['reasons'])[:200]})" for r in reviews[:limit]]
+    shown = [
+        f"{r['doc_id']} ({'summary only: ' if r.get('redo') == 'summary' else ''}"
+        f"{'; '.join(r['reasons'])[:200]})"
+        for r in reviews[:limit]
+    ]
     more = f"; and {len(reviews) - limit} more" if len(reviews) > limit else ""
     return "; ".join(shown) + more

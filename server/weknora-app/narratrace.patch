@@ -42,10 +42,52 @@ index 57f7733..107cea0 100644
  }`
  
 diff --git a/internal/application/service/knowledge_process.go b/internal/application/service/knowledge_process.go
-index b675cdf..a29c8bc 100644
+index b675cdf..1defd0d 100644
 --- a/internal/application/service/knowledge_process.go
 +++ b/internal/application/service/knowledge_process.go
-@@ -4502,6 +4502,9 @@ func isLikelyRateLimitError(err error) bool {
+@@ -1482,6 +1482,9 @@ func (s *knowledgeService) ProcessSummaryGeneration(ctx context.Context, t *asyn
+ 	// profileKB is the knowledge base once loaded; the deferred handler uses
+ 	// it to schedule the knowledge-base description refresh on terminal exit.
+ 	var profileKB *types.KnowledgeBase
++	// NarraTrace (wiki_narratrace.go, section 4): set when a "model unavailable" attempt with
++	// no retry left handed the summary over to a new task; that task drains the slot.
++	handedOver := false
+ 	defer func() {
+ 		// Decrement the parent's enrichment counter on terminal exit.
+ 		// "Terminal" is keyed on the value RETURNED to asynq, not on
+@@ -1493,12 +1496,12 @@ func (s *knowledgeService) ProcessSummaryGeneration(ctx context.Context, t *asyn
+ 		// "finalizing". When we DO return an error asynq will retry, so
+ 		// we only drain on the final attempt.
+ 		finalizeSubtaskDetached(ctx, s.repo, payload.KnowledgeID, "summary",
+-			retErr, false, isFinalAsynqAttempt(ctx))
++			retErr, handedOver, isFinalAsynqAttempt(ctx))
+ 		// Every terminal exit changes what the knowledge-base aggregation
+ 		// sees (a new profile, a cleared one, or a document that will never
+ 		// get one), so the debounced refresh is requested regardless of
+ 		// outcome. It is a no-op unless the KB opted in.
+-		if retErr == nil && profileKB != nil {
++		if retErr == nil && profileKB != nil && !handedOver {
+ 			_ = requestKnowledgeBaseProfileRefresh(ctx, s.task, profileKB, false)
+ 		}
+ 		if span == nil {
+@@ -1608,6 +1611,16 @@ func (s *knowledgeService) ProcessSummaryGeneration(ctx context.Context, t *asyn
+ 		summaryOut["error"] = previewText(generationErr.Error(), 500)
+ 		summaryOut["error_type"] = fmt.Sprintf("%T", generationErr)
+ 
++		if narratraceHandOverSummary(ctx, s.task, payload, generationErr, summaryTaskWillRetry(ctx)) {
++			handedOver = true // NarraTrace: wiki_narratrace.go, section 4
++			summaryErr = nil
++			applyRetryableSummaryFailureState(knowledge, textChunks, true)
++			if updateErr := s.saveSummaryState(ctx, knowledge); updateErr != nil {
++				logger.Warnf(ctx, "Failed to mark summary pending for its new task: %v", updateErr)
++			}
++			summaryOut["handed_over"] = true
++			return nil
++		}
+ 		if summaryTaskWillRetry(ctx) {
+ 			applyRetryableSummaryFailureState(knowledge, textChunks, true)
+ 			if updateErr := s.saveSummaryState(ctx, knowledge); updateErr != nil {
+@@ -4502,6 +4515,9 @@ func isLikelyRateLimitError(err error) bool {
  	if err == nil {
  		return false
  	}
@@ -177,10 +219,10 @@ index 0eb678f..ccc5663 100644
  	// this similarity are always included regardless of the top-K cap.
 diff --git a/internal/application/service/wiki_narratrace.go b/internal/application/service/wiki_narratrace.go
 new file mode 100644
-index 0000000..ef7c273
+index 0000000..15e469e
 --- /dev/null
 +++ b/internal/application/service/wiki_narratrace.go
-@@ -0,0 +1,193 @@
+@@ -0,0 +1,250 @@
 +package service
 +
 +// NarraTrace changes to WeKnora v0.9.0 (1 and 4 Dec 2026). Kept in this one file where
@@ -194,14 +236,18 @@ index 0000000..ef7c273
 +
 +import (
 +	"context"
++	"encoding/json"
 +	"fmt"
 +	"os"
 +	"strconv"
 +	"strings"
 +	"sync"
++	"time"
 +
 +	"github.com/Tencent/WeKnora/internal/logger"
 +	"github.com/Tencent/WeKnora/internal/types"
++	"github.com/Tencent/WeKnora/internal/types/interfaces"
++	"github.com/hibiken/asynq"
 +)
 +
 +// ── 1. How much of each document the wiki reads ──────────────────────────
@@ -374,22 +420,77 @@ index 0000000..ef7c273
 +	}
 +	return nil
 +}
++
++// ── 4. A summary waits for the model, whatever went before (12 Dec 2026) ──
++//
++// Problem: section 3 keeps a task's retry budget while the model is unavailable, but a
++// summary task whose budget was already used up by other failures (calls cut off when the
++// LLM gateway restarted, a 30-minute task limit reached) took its "model unavailable" attempt
++// as its last: asynq archived it (task_dead_letters) and the document's description fell back
++// to its first chunk. Why it matters: in the DHRC-100 build 47 reviews ended with no summary,
++// and the pipeline's completeness check then re-ran 76 reviews from scratch (9 Dec 2026),
++// which undid a build that was 99% done. Fix: such an attempt hands the summary over to a
++// fresh task a minute later, with a fresh budget, instead of giving up. The handing-over task
++// ends without error and leaves the document's "finalizing" slot to the new task, so the
++// document is counted done once, when its summary really is.
++
++// narratraceSummaryHandoverDelay spaces a handed-over summary from the attempt that handed it
++// over (internal/router/narratrace_task.go waits as long between ordinary retries).
++const narratraceSummaryHandoverDelay = 60 * time.Second
++
++// narratraceSummaryTask is the summary task for payload, as WeKnora's own post-process
++// enqueues it (knowledge_post_process.go), starting after delay.
++func narratraceSummaryTask(payload types.SummaryGenerationPayload, delay time.Duration) (*asynq.Task, error) {
++	payloadBytes, err := json.Marshal(payload)
++	if err != nil {
++		return nil, err
++	}
++	return asynq.NewTask(types.TypeSummaryGeneration, payloadBytes,
++		asynq.Queue(types.QueueSummary), asynq.MaxRetry(3), asynq.Timeout(30*time.Minute),
++		asynq.ProcessIn(delay)), nil
++}
++
++// narratraceHandOverSummary decides what a failed summary attempt does: true when err says the
++// model was unavailable, this attempt has no retry left, and a fresh task was enqueued to try
++// again. Then the caller ends without error and without draining the document's slot.
++func narratraceHandOverSummary(
++	ctx context.Context, task interfaces.TaskEnqueuer, payload types.SummaryGenerationPayload,
++	err error, willRetry bool,
++) bool {
++	if willRetry || task == nil || !types.IsModelUnavailable(err) {
++		return false
++	}
++	next, buildErr := narratraceSummaryTask(payload, narratraceSummaryHandoverDelay)
++	if buildErr != nil {
++		logger.Warnf(ctx, "summary: couldn't build the handed-over task for %s: %v", payload.KnowledgeID, buildErr)
++		return false
++	}
++	if _, enqueueErr := task.Enqueue(next); enqueueErr != nil {
++		logger.Warnf(ctx, "summary: couldn't hand over %s to a new task: %v", payload.KnowledgeID, enqueueErr)
++		return false
++	}
++	logger.Infof(ctx, "summary: model unavailable for %s with no retry left; handed over to a new task",
++		payload.KnowledgeID)
++	return true
++}
 diff --git a/internal/application/service/wiki_narratrace_test.go b/internal/application/service/wiki_narratrace_test.go
 new file mode 100644
-index 0000000..1576b88
+index 0000000..5ebb3a3
 --- /dev/null
 +++ b/internal/application/service/wiki_narratrace_test.go
-@@ -0,0 +1,122 @@
+@@ -0,0 +1,177 @@
 +package service
 +
 +import (
 +	"context"
++	"encoding/json"
 +	"errors"
 +	"fmt"
 +	"strings"
 +	"testing"
 +
 +	"github.com/Tencent/WeKnora/internal/types"
++	"github.com/hibiken/asynq"
 +)
 +
 +// NarraTrace: WEKNORA_WIKI_MAX_CONTENT_CHARS sets how much of a document the wiki reads.
@@ -502,6 +603,59 @@ index 0000000..1576b88
 +		t.Fatalf("got %v, want a and b", into)
 +	}
 +}
++
++type narratraceRecordingEnqueuer struct {
++	tasks []*asynq.Task
++	fail  error
++}
++
++func (q *narratraceRecordingEnqueuer) Enqueue(task *asynq.Task, _ ...asynq.Option) (*asynq.TaskInfo, error) {
++	if q.fail != nil {
++		return nil, q.fail
++	}
++	q.tasks = append(q.tasks, task)
++	return &asynq.TaskInfo{}, nil
++}
++
++// NarraTrace (12 Dec 2026): a summary attempt that finds the model unavailable with no retry
++// left hands the summary to a fresh task rather than giving it up.
++func TestSummaryHandedOverWhileModelUnavailable(t *testing.T) {
++	ctx := context.Background()
++	payload := types.SummaryGenerationPayload{TenantID: 7, KnowledgeBaseID: "kb", KnowledgeID: "k1", Attempt: 3}
++	unavailable := fmt.Errorf("create chat completion: API request failed with status 503: %s",
++		`{"error":{"code":"narratrace_model_unavailable"}}`)
++	real := errors.New("API request failed with status 400: prompt too long")
++
++	q := &narratraceRecordingEnqueuer{}
++	if narratraceHandOverSummary(ctx, q, payload, unavailable, true) {
++		t.Error("handed over while the task still had a retry")
++	}
++	if narratraceHandOverSummary(ctx, q, payload, real, false) {
++		t.Error("handed over a real failure")
++	}
++	if len(q.tasks) != 0 {
++		t.Fatalf("enqueued %d tasks, want none", len(q.tasks))
++	}
++	if !narratraceHandOverSummary(ctx, q, payload, unavailable, false) {
++		t.Fatal("gave the summary up while the model was unavailable")
++	}
++	if len(q.tasks) != 1 || q.tasks[0].Type() != types.TypeSummaryGeneration {
++		t.Fatalf("got %v, want one %s task", q.tasks, types.TypeSummaryGeneration)
++	}
++	var got types.SummaryGenerationPayload
++	if err := json.Unmarshal(q.tasks[0].Payload(), &got); err != nil {
++		t.Fatal(err)
++	}
++	if got.KnowledgeID != "k1" || got.Attempt != 3 || got.TenantID != 7 {
++		t.Errorf("handed-over payload %+v, want the same document and attempt", got)
++	}
++
++	// No queue to hand over to: keep WeKnora's own behaviour.
++	broken := &narratraceRecordingEnqueuer{fail: errors.New("redis down")}
++	if narratraceHandOverSummary(ctx, broken, payload, unavailable, false) {
++		t.Error("claimed a hand-over the queue refused")
++	}
++}
 diff --git a/internal/router/narratrace_task.go b/internal/router/narratrace_task.go
 new file mode 100644
 index 0000000..4e5adc2
@@ -537,17 +691,22 @@ index 0000000..4e5adc2
 +}
 diff --git a/internal/router/narratrace_task_test.go b/internal/router/narratrace_task_test.go
 new file mode 100644
-index 0000000..485a533
+index 0000000..ced6160
 --- /dev/null
 +++ b/internal/router/narratrace_task_test.go
-@@ -0,0 +1,27 @@
+@@ -0,0 +1,68 @@
 +package router
 +
 +import (
++	"context"
 +	"errors"
 +	"fmt"
++	"net/http"
++	"strings"
 +	"testing"
++	"time"
 +
++	"github.com/Tencent/WeKnora/internal/models/api"
 +	"github.com/Tencent/WeKnora/internal/types"
 +)
 +
@@ -566,6 +725,42 @@ index 0000000..485a533
 +	}
 +	if !isTaskFailure(fmt.Errorf("x: %w", errors.New("boom"))) || isTaskFailure(types.ErrModelUnavailable) {
 +		t.Error("wrapped errors misread")
++	}
++}
++
++// NarraTrace (12 Dec 2026): a call that never reached the LLM gateway (it was restarting) is
++// "the model was unavailable" too; other services' transport errors and the gateway's real
++// answers are not.
++func TestAnUnreachableGatewayIsModelUnavailable(t *testing.T) {
++	// WeKnora's own HTTP client, against the gateway's address with nothing listening there.
++	endpoint := api.Endpoint{Client: &http.Client{Timeout: 2 * time.Second}}
++	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost,
++		"http://"+types.GatewayHost+"/v1/chat/completions", strings.NewReader("{}"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	_, sendErr := endpoint.Do(req)
++	if sendErr == nil {
++		t.Skip("something answered at " + types.GatewayHost)
++	}
++	wrapped := fmt.Errorf("create chat completion: %w", sendErr)
++	if isTaskFailure(wrapped) {
++		t.Errorf("an unreachable gateway counted as a failure: %v", wrapped)
++	}
++
++	cut := errors.New(`create chat completion: read response: unexpected EOF calling ` +
++		`"http://llm-gateway:8000/v1/chat/completions"`)
++	refused := errors.New(`send request: Post "http://llm-gateway:8000/v1/chat/completions": ` +
++		`dial tcp 172.18.0.9:8000: connect: connection refused`)
++	elsewhere := errors.New(`send request: Post "http://docreader:50051/read": connection refused`)
++	answered := errors.New(`API request failed with status 400: prompt too long (llm-gateway:8000)`)
++	for _, c := range []struct {
++		err         error
++		unavailable bool
++	}{{cut, true}, {refused, true}, {elsewhere, false}, {answered, false}} {
++		if got := types.IsModelUnavailable(c.err); got != c.unavailable {
++			t.Errorf("IsModelUnavailable(%q) = %v, want %v", c.err, got, c.unavailable)
++		}
 +	}
 +}
 diff --git a/internal/router/task.go b/internal/router/task.go
@@ -592,10 +787,10 @@ index b2fdffb..1eb7299 100644
  }
 diff --git a/internal/types/narratrace_model_unavailable.go b/internal/types/narratrace_model_unavailable.go
 new file mode 100644
-index 0000000..a98d534
+index 0000000..bf939f5
 --- /dev/null
 +++ b/internal/types/narratrace_model_unavailable.go
-@@ -0,0 +1,41 @@
+@@ -0,0 +1,59 @@
 +package types
 +
 +// NarraTrace change to WeKnora v0.9.0 (4 Dec 2026): work waiting for the model is never
@@ -635,5 +830,23 @@ index 0000000..a98d534
 +	if errors.Is(err, ErrModelUnavailable) {
 +		return true
 +	}
-+	return strings.Contains(err.Error(), ModelUnavailableMarker)
++	text := err.Error()
++	return strings.Contains(text, ModelUnavailableMarker) || isGatewayUnreachable(text)
++}
++
++// GatewayHost is the LLM gateway's address inside the server (compose.yaml, f/dhr/weknora.py).
++const GatewayHost = "llm-gateway:8000"
++
++// isGatewayUnreachable reports a call to the gateway that never got a whole answer
++// (12 Dec 2026). Problem: when the gateway restarted (20 times on 9-11 Dec), every call in
++// flight failed with a refused or cut connection, which counted against the task's retry
++// budget like a real failure, so a few restarts during a long GPU wait used it up and the work
++// was dropped. A call that couldn't reach our gateway says nothing about the call itself: the
++// model was unavailable. WeKnora's HTTP client reports such a failure as "send request: ..."
++// or "read response: ..." (models/api TransportError) around Go's error, which names the URL.
++func isGatewayUnreachable(text string) bool {
++	if !strings.Contains(text, GatewayHost) {
++		return false
++	}
++	return strings.Contains(text, "send request: ") || strings.Contains(text, "read response: ")
 +}

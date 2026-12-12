@@ -110,6 +110,10 @@ up to `timeout_seconds` (an hour), as before. All these are settings (`GATEWAY_<
 - `sessions.py`: one session per person: their Blythe login (one 2FA code, kept open with
   keep-alives), their `llm_serve` job, batching, and reading the job's `events.log`. A job
   that ends with calls waiting (time limit, cancelled) is replaced and the calls sent again.
+  The job is remembered in the volume (`/data/sessions/<user>__<model>.json`), so a restarted
+  gateway picks up the job it had instead of submitting another, and before submitting a job
+  the session cancels any earlier job of its own that SLURM still lists (12 Dec 2026: see
+  "One job per person" below).
 - `openai_format.py`: OpenAI requests to `llm_serve` prompts and back, including reading
   Qwen's `<tool_call>` blocks.
 - The job is narratrace-slurm's `llm_serve` (its README); the Blythe commands are the fixed
@@ -165,3 +169,27 @@ that long, a flow asks the gateway to submit the job and then checks back:
 
 `f/dhr/llm.py` has `gateway_start()` and `gateway_refresh()`; the O2 flow's `start_model` and
 `wait_for_model` steps use them, sleeping between checks without holding a Windmill worker.
+
+## One job per person (12 Dec 2026)
+
+From 9 to 11 Dec the gateway was restarted 20 times: every few minutes `check_wiki` asked for
+`/usage` and `/calls`, which read the whole of `usage.jsonl` (by then 260,000+ lines, most of
+them "model unavailable" answers to WeKnora's resent calls) into memory, past the service's
+512 MB. The gateway kept its Blythe job only in memory, so each restart forgot it and
+submitted another. The forgotten jobs later got GPUs and answered, for hours, calls that
+nobody collected, which pulled the account's fair share down, while the job the gateway was
+waiting on sat at the back of the queue: the DHRC-100 build got no answers for three days.
+
+Now:
+
+- `usage.jsonl` is read a line at a time; `/usage` keeps running totals and reads only what
+  was added since, and `/calls` keeps only the newest `limit` matches. `check_wiki` asks only
+  for calls since the last one it copied.
+- A waiting call keeps its prompt compressed, and the service may use 1 GB.
+- The session's job is saved in `/data/sessions/` and picked up after a restart.
+- Before submitting a new job, the session cancels (`scancel`) every earlier job it submitted
+  that SLURM still lists, queued or running. So you should never see more than one
+  `narratrace-serve` job per person and model from the gateway. If you do, cancel the older
+  ones; the gateway carries on with the one it names in `GET /status`.
+- Cancelling the gateway's current job while WeKnora still has calls waiting makes the gateway
+  submit a new one straight away. To stop a build, use `f/dhr/O2/delete_wiki`.

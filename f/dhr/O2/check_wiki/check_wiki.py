@@ -45,9 +45,19 @@ fails the build, naming it, instead of it counting as built. Only the build's cr
 checks do this (the re-runs call the model through their WeKnora entry); anyone else's
 check leaves a quiet build's status alone. Safe to run on its own at any time for any build
 you made: for a finished build, f/dhr/O2/repair runs it after starting the model.
+
+Model stalls (12 Dec 2026). Problem: from 9 to 12 Dec the DHRC-100 build got no model answers
+at all (its Blythe jobs were stuck behind forgotten ones in SLURM's queue), yet every check
+only said "waiting for a Blythe GPU", the build kept saying "building", and after 7 days the
+flow ran out of time with nobody told. Solution: when WeKnora has kept asking for `stall_hours`
+(default 6) with no call answered, the check prints a WARNING line, puts the warning in the
+build's status note (the O2 app shows it) and returns it as "model_stalled". The calls are
+also copied from where the last check left off, rather than all of them every time.
 """
 
 from __future__ import annotations
+
+import time
 
 from ...db import apply_migrations, connect
 from ...llm import calls as llm_calls
@@ -68,7 +78,40 @@ from ..wiki_store import (
 )
 
 
-def main(instance_id: str, quiet_before: int = 0, quiet_needed: int = 2, max_reruns: int = 3):
+def model_stall(conn, instance_id: str, stall_hours: float, now: float) -> dict | None:
+    """{"hours": h, "last_answer": t} when the build's calls have kept coming for stall_hours
+    with none answered (the last call within the hour: WeKnora is still asking), else None.
+    Reads wiki.model_calls, so run it after the calls are copied."""
+    last_ok, last_call, first_call = conn.execute(
+        "SELECT extract(epoch FROM max(at) FILTER (WHERE status = 'ok')),"
+        " extract(epoch FROM max(at)), extract(epoch FROM min(at))"
+        " FROM wiki.model_calls WHERE instance_id = %s",
+        (instance_id,),
+    ).fetchone()
+    if last_call is None or now - float(last_call) > 3600:
+        return None  # no calls, or none lately: nothing is waiting for the model
+    since = float(last_ok if last_ok is not None else first_call)
+    hours = (now - since) / 3600
+    if hours < stall_hours:
+        return None
+    return {"hours": round(hours, 1), "last_answer": float(last_ok) if last_ok else None}
+
+
+def stall_note(stall: dict, gateway_line: str) -> str:
+    return (
+        f"WARNING: no model answers for {stall['hours']:g} h while WeKnora keeps asking"
+        f" ({gateway_line}). The Blythe job is probably stuck in SLURM's queue: check it with"
+        " squeue on Blythe. The checks stop after 7 days; f/dhr/O2/repair carries on after that."
+    )
+
+
+def main(
+    instance_id: str,
+    quiet_before: int = 0,
+    quiet_needed: int = 2,
+    max_reruns: int = 3,
+    stall_hours: float = 6,
+):
     wk = WeKnora()
     with connect() as conn:
         apply_migrations(conn)
@@ -125,14 +168,26 @@ def main(instance_id: str, quiet_before: int = 0, quiet_needed: int = 2, max_rer
         # The build's model calls, from the gateway's record (only its creator may read
         # them: the gateway answers with the caller's own calls).
         model_calls = None
+        stall = None
         if build["created_by"] == runner():
             try:
-                fetched = llm_calls(build=instance_id)
+                (last_saved,) = conn.execute(
+                    "SELECT extract(epoch FROM max(at)) FROM wiki.model_calls"
+                    " WHERE instance_id = %s",
+                    (instance_id,),
+                ).fetchone()
+                # A little overlap: calls already copied are skipped (save_calls).
+                since = float(last_saved) - 600 if last_saved is not None else None
+                fetched = llm_calls(build=instance_id, since=since)
                 new = save_calls(conn, instance_id, fetched)
                 summary = calls_summary(conn, instance_id)
                 model_calls = {"new": new, **{k: v for k, v in summary.items() if k != "steps"}}
+                stall = model_stall(conn, instance_id, stall_hours, time.time())
             except Exception as error:  # never let this stop a check
                 model_calls = {"error": str(error)[:300]}
+        if stall:
+            stall["note"] = stall_note(stall, describe_gateway(gateway))
+            print(stall["note"], flush=True)
         stats = wk.wiki_stats(kb_id) or {}
         pages = wk.wiki_pages(kb_id)
         n_links = sum(len(p.get("out_links") or []) for p in pages)
@@ -209,6 +264,10 @@ def main(instance_id: str, quiet_before: int = 0, quiet_needed: int = 2, max_rer
                 "SELECT status_note FROM wiki.instances WHERE instance_id = %s", (instance_id,)
             ).fetchone()
             keep = note if (note or "").startswith("Running ") else None
+            if keep and " · WARNING: " in keep:
+                keep = keep.split(" · WARNING: ")[0]
+            if stall:
+                keep = f"{keep} · {stall['note']}" if keep else stall["note"]
             set_status(conn, instance_id, "building", keep)
     report(progress, 99 if done else None)
     if done:
@@ -227,6 +286,7 @@ def main(instance_id: str, quiet_before: int = 0, quiet_needed: int = 2, max_rer
         "folders": folders,
         "model_calls": model_calls,
         "completeness": completeness,
+        "model_stalled": stall,
         "progress": progress["line"],
         "percent": 100 if done else progress["percent"],
     }
