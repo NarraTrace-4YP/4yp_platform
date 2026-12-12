@@ -1,0 +1,131 @@
+summary: 'O2: repair a wiki build that finished with work missing'
+description: "Finishes, in place, a wiki build that was counted as built while
+  WeKnora had dropped some of its work (4 Dec 2026: before then, a long wait for
+  a GPU could make WeKnora give up on reviews' wiki pages and knowledge-graph
+  chunks). Finds each review missing work (WeKnora failed it, it has no summary
+  page, or WeKnora gave up on some of its work), runs it again in WeKnora, then
+  checks every few minutes like a new build, running a review again if it is
+  still missing work (at most max_reruns times), until nothing is missing. Then
+  copies the build into the analysis graph again. Only the build's creator can
+  run it. A build with nothing missing is left as it is. New builds do all this
+  themselves (f/dhr/O2/pipeline)."
+value:
+  modules:
+    - id: find_and_rerun
+      summary: Find the reviews missing work and run them again in WeKnora
+      value:
+        type: script
+        input_transforms:
+          instance_id:
+            type: javascript
+            expr: flow_input.instance_id
+          max_reruns:
+            type: javascript
+            expr: flow_input.max_reruns ?? 3
+        path: f/dhr/O2/repair_wiki/repair_wiki
+      stop_after_if:
+        expr: result.nothing_to_do === true
+        skip_if_stopped: false
+      timeout:
+        type: static
+        value: 900
+    - id: start_model
+      summary: Submit the model job on your Blythe account (returns at once)
+      value:
+        type: script
+        input_transforms:
+          model:
+            type: javascript
+            expr: results.find_and_rerun.model
+        path: f/dhr/O2/start_model/start_model
+      continue_on_error: true
+      timeout:
+        type: static
+        value: 300
+    - id: wait_for_wiki
+      summary: Check every few minutes until nothing is missing, saving the wiki each
+        time
+      value:
+        type: whileloopflow
+        modules:
+          - id: check_wiki
+            summary: Check the build, save the wiki so far, and run again any review still
+              missing work
+            value:
+              type: script
+              input_transforms:
+                instance_id:
+                  type: javascript
+                  expr: flow_input.instance_id
+                max_reruns:
+                  type: javascript
+                  expr: flow_input.max_reruns ?? 3
+                quiet_before:
+                  type: javascript
+                  expr: results.check_wiki?.quiet ?? 0
+                quiet_needed:
+                  type: static
+                  value: 2
+              path: f/dhr/O2/check_wiki/check_wiki
+            retry:
+              constant:
+                attempts: 2
+                seconds: 60
+            sleep:
+              type: javascript
+              expr: (flow_input.check_every_minutes || 5) * 60
+            stop_after_if:
+              expr: result.done === true
+              skip_if_stopped: false
+            timeout:
+              type: static
+              value: 1800
+        max_duration_secs: 604800
+        skip_failures: false
+    - id: to_neo4j
+      summary: Copy the repaired wiki and its knowledge graph into the analysis graph
+        again; a failure here leaves the build as it is
+      value:
+        type: script
+        input_transforms:
+          all_builds:
+            type: static
+            value: false
+          instance_id:
+            type: javascript
+            expr: flow_input.instance_id
+          remove:
+            type: static
+            value: false
+        path: f/dhr/O2/to_neo4j/to_neo4j
+      continue_on_error: true
+      retry:
+        constant:
+          attempts: 1
+          seconds: 60
+      timeout:
+        type: static
+        value: 1800
+schema:
+  $schema: https://json-schema.org/draft/2020-12/schema
+  type: object
+  order:
+    - instance_id
+    - max_reruns
+    - check_every_minutes
+  properties:
+    check_every_minutes:
+      type: integer
+      description: Minutes between checks.
+      default: 5
+    instance_id:
+      type: string
+      description: The build to repair, as the O2 app shows it (wiki-...). You must
+        have made it.
+    max_reruns:
+      type: integer
+      description: Times one review may be run again (earlier re-runs count) before
+        the build fails instead, naming it.
+      default: 3
+  required:
+    - instance_id
