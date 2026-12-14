@@ -15,3 +15,5 @@ runtime/*
 !runtime/.gitkeep
 # made when an app is linted or bundled
 *.raw_app/package-lock.json
+# server-only Caddy sites (password hashes etc.), not committed
+caddy/sites/

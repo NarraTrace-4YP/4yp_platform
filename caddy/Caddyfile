@@ -103,3 +103,7 @@
 		reverse_proxy weknora-neo4j:7474
 	}
 }
+
+# Extra sites that exist only on this server, such as the separate Git LFS server (see
+# caddy/sites/). Nothing matches, and that is fine, when the folder is empty.
+import sites/*.caddy
