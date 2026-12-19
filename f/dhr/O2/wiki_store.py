@@ -140,7 +140,7 @@ def calls_summary(conn, instance_id: str) -> dict:
 
 def builds_in_use(conn, user: str, entry_id: str) -> dict[str, str]:
     """{instance_id: model} of `user`'s unfinished builds through WeKnora entry `entry_id`
-    (one build at a time per person: f/dhr/weknora.py model_entry)."""
+    (one build at a time per entry, so per model: f/dhr/weknora.py model_entry)."""
     rows = conn.execute(
         "SELECT instance_id, model FROM wiki.instances WHERE created_by = %s"
         " AND status = ANY(%s) AND settings->>'weknora_model_id' = %s",

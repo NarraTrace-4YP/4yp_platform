@@ -13,10 +13,11 @@ catalogue, gateway/sessions.py MODELS; "default" is the gateway's default), the 
 works (the team space's, f/dhr/weknora_api_key), every knowledge-base setting is allowed
 (f/dhr/O2/kb_settings.py), WeKnora's graph database is on when the knowledge graph is
 wanted, and the chosen reviews are in the database, grouped by O1. It points this person's
-one WeKnora entry, "Qwen (<username>)", at the chosen model (made if they have none; never
-copied: f/dhr/weknora.py), and stops if a build of theirs is still running (one at a time,
-29 Nov 2026: they share the entry, and each call is recorded against its build). Starts
-nothing on Blythe.
+WeKnora entry for the model, "Qwen (<username>)" (or, for a Claude model, its own entry,
+e.g. "Claude Opus 5.5 (<username>)"), at the chosen model (made if they have none; never
+copied: f/dhr/weknora.py), and stops if a build of theirs on the same entry is still running
+(29 Nov 2026: builds share the entry, and each call is recorded against its build). Builds
+on different models run side by side (19 Dec 2026). Starts nothing on Blythe.
 
 Fix (29 Nov 2026, problem "duplicate WeKnora model entries"): this used to copy a new WeKnora
 entry for each model chosen. Solution: one entry per person, switched to each build's model.

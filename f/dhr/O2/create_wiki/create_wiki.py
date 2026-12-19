@@ -28,7 +28,7 @@ WeKnora model entry for every model a person chose. Solution: each person has on
 records the build (f/dhr/weknora.py model_entry). It also stamps the build's id on the entry,
 so WeKnora tags each of its model calls with it (the build's call history, kept in
 wiki.model_calls by check_wiki). It stops, before anything is made, if another build of
-theirs is still running: one at a time per person.
+theirs on the same model is still running: one at a time per model (19 Dec 2026).
 
 Records a new build in wiki.instances, creates a knowledge base in the team's WeKnora space
 (wiki on, knowledge graph on unless turned off, vector and keyword search off) with the

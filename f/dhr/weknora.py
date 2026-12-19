@@ -60,9 +60,25 @@ def runner() -> str | None:
     return os.environ.get("WM_USERNAME")
 
 
-def model_label(user: str) -> str:
-    """The display name each person gives their own model entry in the shared space."""
+def model_label(user: str, model: str | None = None) -> str:
+    """The display name of a person's model entry in the shared space for gateway model key
+    `model`: "Qwen (<user>)" for the Qwen models on Blythe, and one entry per Claude model,
+    e.g. "Claude Opus 5.5 (<user>)" for claude-opus-5-5.
+
+    Fix (19 Dec 2026, Rowan: refusing a second build was "silly"). Problem: everyone had one
+    entry for every model, and a build can't switch an entry another of their builds is using,
+    so a Claude build was refused while a Qwen build ran. Solution: each Claude model gets its
+    own entry, so builds on different models run side by side (two builds on the same model
+    still share one entry, and still wait for each other)."""
+    if is_claude(model):
+        family, *version = model.split("-")[1:]
+        return f"Claude {family.capitalize()} {'.'.join(version)} ({user})"
     return f"Qwen ({user})"
+
+
+def is_claude(model: str | None) -> bool:
+    """Whether a gateway model key is a Claude model (Anthropic's API, gateway/claude.py)."""
+    return bool(model) and model.startswith("claude-")
 
 
 def _variable(path: str) -> str | None:
@@ -169,7 +185,7 @@ class WeKnora:
         user = user or runner()
         chat = [m for m in models if m.get("type") == "KnowledgeQA"]
         if self.shared:
-            label = model_label(user or "?")
+            label = model_label(user or "?", name)
             found = [m for m in chat if m.get("name") == name and m.get("display_name") == label]
             if not found:
                 seen = (
@@ -229,7 +245,7 @@ class WeKnora:
         each call against its build (29 Nov 2026, the call history of each wiki build).
         release_entry() takes the stamp off when the build ends.
 
-        One build at a time per person (Rowan, 29 Nov 2026): a knowledge base calls the model
+        One build at a time per entry (Rowan, 29 Nov 2026; per model since 19 Dec, model_label): a knowledge base calls the model
         through the entry, so switching its model or its stamp would change them for a build
         of theirs still running. in_use(entry_id) -> {instance_id: model} of their unfinished
         builds through that entry (f/dhr/O2/wiki_store.py builds_in_use); if there is one
@@ -243,13 +259,19 @@ class WeKnora:
         incomplete, which the build would need anyway."""
         user = user or runner() or "?"
         new_key = new_key or gateway_key
-        label = model_label(user)
+        label = model_label(user, model["id"])
         chat = [m for m in self.models() if m.get("type") == "KnowledgeQA"]
         if not self.shared:  # someone's own space: any chat model with that name will do
             found = [m for m in chat if model["id"] in (m.get("name"), m.get("display_name"))]
             if found:
                 return found[0]
         mine = [m for m in chat if (m.get("display_name") or "").endswith(f"({user})")]
+        # Each Claude model has an entry of its own (model_label): a Claude build uses only
+        # that one, and a Qwen build never takes over a Claude entry.
+        if is_claude(model["id"]):
+            mine = [m for m in mine if m.get("display_name") == label]
+        else:
+            mine = [m for m in mine if not (m.get("display_name") or "").startswith("Claude ")]
         if mine:
             # Their "Qwen (<user>)" first, then one that goes through the gateway; oldest
             # first, so the same entry is chosen every time.
@@ -267,10 +289,11 @@ class WeKnora:
                 if running:
                     which = ", ".join(f"{b} ({m})" for b, m in sorted(running.items()))
                     raise WeKnoraError(
-                        f"A wiki build of yours is still running: {which}. Each person runs one"
-                        " build at a time (they share your WeKnora entry, and each call is"
-                        " recorded against the build that made it). Wait until it has finished,"
-                        " or delete it with f/dhr/O2/delete_wiki."
+                        f"A wiki build of yours on this model is still running: {which}. Builds"
+                        " on different models run side by side, but two on the same model share"
+                        " your WeKnora entry for it (each call is recorded against the build"
+                        " that made it), so they go one at a time. Wait until it has finished,"
+                        " pick another model, or delete it with f/dhr/O2/delete_wiki."
                     )
             params = entry.get("parameters") or {}
             headers = dict(params.get("custom_headers") or {})

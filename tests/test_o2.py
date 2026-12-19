@@ -1568,6 +1568,62 @@ def test_one_build_at_a_time_per_person():
     assert entry["parameters"]["custom_headers"] == {"X-NarraTrace-Build": "wiki-1"}
 
 
+CLAUDE_OPUS = {
+    "id": "claude-opus-5-5",
+    "label": "Claude Opus 5.5 (API)",
+    "model": "claude-opus-5-5",
+    "context_window": 1_000_000,
+    "concurrency": 16,
+    "provider": "claude",
+}
+
+
+def test_a_claude_build_runs_beside_a_qwen_build():
+    """19 Dec 2026 (Rowan: refusing it was "silly"): each Claude model has an entry of its own,
+    so a Claude build starts while a Qwen build of the same person is running, and neither
+    build's entry (or its build stamp) is touched by the other."""
+    qwen = {
+        "id": "m1",
+        "name": "qwen-27b-bf16-graphs",
+        "display_name": "Qwen (rshields2004)",
+        "type": "KnowledgeQA",
+        "parameters": {
+            "base_url": "http://llm-gateway:8000/v1",
+            "context_window": 131072,
+            "max_concurrency": 64,
+            "custom_headers": {"X-NarraTrace-Build": "wiki-1"},
+        },
+    }
+    fake = FakeModels([qwen])
+    wk = fake_weknora(fake, shared=True)
+    running = {"m1": {"wiki-1": "qwen-27b-bf16-graphs"}}
+    entry = wk.model_entry(
+        CLAUDE_OPUS,
+        user="rshields2004",
+        build="wiki-2",
+        in_use=lambda i: running.get(i, {}),
+        new_key=lambda: "ntk_rs_abc",
+    )
+    assert entry["id"] != "m1" and entry["display_name"] == "Claude Opus 5.5 (rshields2004)"
+    assert entry["name"] == "claude-opus-5-5"
+    assert entry["parameters"]["custom_headers"] == {"X-NarraTrace-Build": "wiki-2"}
+    assert "Anthropic's API" in entry["description"]
+    assert qwen["name"] == "qwen-27b-bf16-graphs"
+    assert qwen["parameters"]["custom_headers"] == {"X-NarraTrace-Build": "wiki-1"}
+    # Its next Claude build reuses that entry; a Qwen build never takes it over.
+    claude_id = entry["id"]
+    running = {"m1": {}, claude_id: {}}
+    assert wk.model_entry(CLAUDE_OPUS, user="rshields2004", in_use=running.get)["id"] == claude_id
+    assert wk.model_entry(BF16_GRAPHS, user="rshields2004", in_use=running.get)["id"] == "m1"
+    assert len(fake.models) == 2
+    # Two builds on the same Claude model still wait for each other.
+    running = {claude_id: {"wiki-2": "claude-opus-5-5"}}
+    with pytest.raises(WeKnoraError, match="still running: wiki-2"):
+        wk.model_entry(
+            CLAUDE_OPUS, user="rshields2004", build="wiki-3", in_use=lambda i: running.get(i, {})
+        )
+
+
 def test_with_no_entry_at_all_one_is_made_with_the_gateway_key():
     """1 Dec 2026: nobody sets WeKnora up. The entry is made with the runner's gateway key,
     not a Windmill token (which a Windmill job can't make)."""
