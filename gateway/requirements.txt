@@ -6,3 +6,5 @@ paramiko==5.1.0
 pyotp==2.12.1
 # The copy of each person's Blythe set-up behind their gateway key is encrypted (keys.py).
 cryptography==50.0.2
+# Claude models through Anthropic's API (gateway/claude.py, 19 Dec 2026).
+anthropic==2.23.0

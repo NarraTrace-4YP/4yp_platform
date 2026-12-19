@@ -19,7 +19,15 @@ def test_the_image_uses_the_locked_package_versions():
         if line.strip() and not line.startswith("#"):
             name, version = line.split("==")
             pins[name.strip()] = version.strip()
-    assert set(pins) == {"fastapi", "uvicorn", "httpx", "paramiko", "pyotp", "cryptography"}
+    assert set(pins) == {
+        "fastapi",
+        "uvicorn",
+        "httpx",
+        "paramiko",
+        "pyotp",
+        "cryptography",
+        "anthropic",
+    }
     for name, version in pins.items():
         assert LOCKED[name] == version, (
             f"{name} is {version} in the image but {LOCKED[name]} in uv.lock"

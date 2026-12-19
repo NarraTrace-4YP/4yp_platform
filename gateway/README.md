@@ -152,6 +152,48 @@ model's Hugging Face name, get `qwen-27b-bf16-graphs` instead (`RETIRED` in `ses
 also listed as `retired` by `GET /v1/models`), so wikis built on them and an old
 `GATEWAY_DEFAULT_MODEL` in `.env` keep working.
 
+## Claude models (19 Dec 2026)
+
+Three more entries in `MODELS` send calls to Anthropic's API instead of a Blythe job
+(`gateway/claude.py`). A wiki build picks one in the O2 flow's `model` choice; WeKnora and
+the team's scripts call them through the gateway exactly as they call Qwen.
+
+| Key | US$ per million tokens (in / out) | Prompt limit | At once |
+| --- | --- | --- | --- |
+| `claude-opus-5-5` | 4 / 20 | 1,000,000 | 16 |
+| `claude-sonnet-5-5` | 2 / 10 | 1,000,000 | 16 |
+| `claude-haiku-5-5` | 0.10 / 0.50 (0.50 / 2.50 over 100,000 prompt tokens) | 1,000,000 | 16 |
+
+**Setting up.** Put the team's key in the server's `.env` and rebuild the gateway:
+
+    ANTHROPIC_API_KEY=sk-ant-...        # in /opt/dhr/.env
+    sudo /opt/dhr/server/update.sh
+
+Without a key the Claude models say so (`GET /status?model=claude-opus-5-5`, and a build's
+`wait_for_model` step stops with that reason). The Qwen model is unaffected either way.
+
+**What differs from Qwen.**
+
+- No waiting for GPUs: `POST /start` and `GET /status` report the model `answering` at once.
+- Every call is paid for from the key's credit. Each call records its estimated cost
+  (`cost_usd` in `GET /calls`, from the prices in `MODELS`), and `GET /usage` adds them up.
+  The Claude Console shows the exact figure.
+- Claude thinks before answering (adaptive thinking; `GATEWAY_CLAUDE_EFFORT`, default
+  `medium`, sets how hard). Thinking counts against `max_tokens`, so the gateway adds
+  `GATEWAY_CLAUDE_THINKING_TOKENS` (16,000) to each call's limit.
+- Long repeated instructions are cached by the API (a cached prompt token costs about a
+  twentieth of a new one). WeKnora's calls sent again are shared, as for Qwen, so a resent
+  call isn't paid for twice.
+- `temperature`, `top_p` and `seed` are ignored (current Claude models refuse them).
+  `response_format` with a JSON schema uses Claude's structured outputs; a schema those can't
+  take is asked for in words instead. `labels` requests are refused (Claude gives no label
+  probabilities), so O1's template matching stays on Qwen.
+- When the API can't answer (rate limit, overloaded, the credit used up, the key refused),
+  WeKnora is told the model is unavailable, so it pauses and sends the calls again later;
+  no work is dropped. Top up or fix the key and the build carries on.
+- If Claude's safety checks decline a call, the API retries it on the model's fallback
+  (server-side fallback); a call still declined fails like any other model error.
+
 **Adding a model:** add an entry to `MODELS` (and its key to the O2 flow's `model` choices),
 download it on Blythe with `slurm/jobs/setup_env.sbatch <Hugging Face name>` for each
 person, merge and run `update.sh`. Nobody edits WeKnora: `f/dhr/O2/check_setup` makes each

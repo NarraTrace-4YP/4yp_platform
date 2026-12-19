@@ -6,7 +6,7 @@ Run with `uvicorn --factory gateway.app:create_app` (gateway/Dockerfile does).
                                 is supported, and the extra "labels" and "thinking")
     GET  /v1/models             the model it serves
     GET  /status                your session: your job on Blythe and your waiting calls
-    GET  /usage                 your calls and tokens so far
+    GET  /usage                 your calls, tokens and (Claude models) estimated cost so far
     GET  /calls                 your calls one by one (?build=... for one wiki build)
     POST /keys                  your gateway key, for WeKnora (with your Windmill token)
     GET  /health                for Docker's health check (no key needed)
@@ -47,11 +47,21 @@ from fastapi.responses import JSONResponse
 
 from f.dhr.blythe import Blythe, BlytheError, load_account
 
+from .claude import ClaudeSession
 from .keys import PREFIX as KEY_PREFIX
 from .keys import Keys
 from .openai_format import RequestError, to_completion, to_prompt
 from .purposes import purpose as call_purpose
-from .sessions import MODELS, RETIRED, GatewayError, Session, Settings, describe, prompt_key
+from .sessions import (
+    MODELS,
+    RETIRED,
+    GatewayError,
+    Session,
+    Settings,
+    describe,
+    is_api,
+    prompt_key,
+)
 
 # In the body of a 503 telling WeKnora the model is unavailable (4 Dec 2026). Our WeKnora build
 # looks for it (server/weknora-app/narratrace.patch, IsModelUnavailable) and then tries the
@@ -117,8 +127,11 @@ class Windmill:
 
 
 class Gateway:
-    def __init__(self, windmill: Windmill, settings: Settings, data: Path, connect=None):
+    def __init__(
+        self, windmill: Windmill, settings: Settings, data: Path, connect=None, claude=None
+    ):
         self.windmill, self.settings, self.data = windmill, settings, data
+        self.claude = claude  # the Anthropic client for Claude models; replaced in the tests
         self.keys = Keys(data / "keys")
         self.sessions: dict[tuple[str, str], Session] = {}  # (user, model key) -> session
         self.lock = threading.Lock()
@@ -181,7 +194,10 @@ class Gateway:
         model = model or self.settings.default_model
         with self.lock:
             session = self.sessions.get((user, model))
-            if session is None:
+            if session is None and is_api(model):  # Claude: no Blythe (gateway/claude.py)
+                session = ClaudeSession(user, self.settings, model, client=self.claude)
+                self.sessions[(user, model)] = session
+            elif session is None:
                 name = re.sub(r"[^A-Za-z0-9_.-]", "_", f"{user}__{model}")
                 session = Session(
                     user,
@@ -276,9 +292,11 @@ class Gateway:
                     totals["calls"] += 1
                     totals["prompt_tokens"] += entry.get("prompt_tokens", 0)
                     totals["completion_tokens"] += entry.get("completion_tokens", 0)
+                    if entry.get("cost_usd"):  # Claude calls (19 Dec 2026): US$, estimated
+                        totals["cost_usd"] = round(totals.get("cost_usd", 0) + entry["cost_usd"], 6)
                 self.totals_read = end
             totals = dict(self.totals.get(user) or {})
-        totals = {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0, **totals}
+        totals = {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "cost_usd": 0, **totals}
         return {"user": user, **totals}
 
 
@@ -537,8 +555,9 @@ def create_app(gateway: Gateway | None = None) -> FastAPI:
                 return model_unavailable(str(problem)[:300])
             finish("error", str(problem))
             return error(502, str(problem), "server")
+        paid = {"cost_usd": result["cost_usd"]} if result.get("cost_usd") else {}
         if result.get("error"):
-            finish("error", result["error"], run_id=result.get("run_id"))
+            finish("error", result["error"], run_id=result.get("run_id"), **paid)
             if result["error"].startswith("prompt too long"):
                 return error(
                     400, result["error"], "invalid_request_error", "context_length_exceeded"
@@ -550,6 +569,7 @@ def create_app(gateway: Gateway | None = None) -> FastAPI:
             run_id=result.get("run_id"),
             prompt_tokens=completion["usage"]["prompt_tokens"],
             completion_tokens=completion["usage"]["completion_tokens"],
+            **paid,
         )
         return completion
 

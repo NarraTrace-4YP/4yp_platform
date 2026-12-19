@@ -26,8 +26,9 @@ from __future__ import annotations
 
 import os
 
-# The model a call names when it doesn't choose one: the gateway's default (since 1 Dec 2026
-# its only model, qwen-27b-bf16-graphs); models() lists what it serves (the catalogue is
+# The model a call names when it doesn't choose one: the gateway's default
+# (qwen-27b-bf16-graphs, on Blythe; the Claude models, through Anthropic's API, are chosen
+# by name, e.g. model="claude-opus-5-5"); models() lists what it serves (the catalogue is
 # MODELS in gateway/sessions.py, the only place model names are written). Names of models it
 # no longer runs (qwen-27b-bf16, qwen-27b-fp8) lead to their replacement, so older builds work.
 MODEL = "default"
@@ -183,10 +184,17 @@ def describe_gateway(status: dict) -> str:
     """One plain sentence about the model job, for a progress log."""
     if "error" in status:
         return f"model: {status['error']}"
+    usage = status.get("usage") or {}
+    if status.get("provider") == "claude":  # Anthropic's API, no Blythe job (19 Dec 2026)
+        working = status.get("calls_with_the_job", 0) + status.get("calls_waiting_to_send", 0)
+        return (
+            f"model {status.get('model')} through the Claude API: {working:,} call(s) in"
+            f" progress; {usage.get('calls', 0):,} calls answered in total, about"
+            f" ${usage.get('cost_usd', 0):,.2f} of API credit used by you so far"
+        )
     if not status.get("run_id"):
         return "model: not running yet (it starts with the first call)"
     which = f" {status['model']}" if status.get("model") else ""
-    usage = status.get("usage") or {}
     state = JOB_STATES.get(status.get("job_state") or "", status.get("job_state") or "starting")
     working, waiting = status.get("calls_with_the_job", 0), status.get("calls_waiting_to_send", 0)
     now = f"working on {working:,} call{'s' if working != 1 else ''}" if working else "no calls now"

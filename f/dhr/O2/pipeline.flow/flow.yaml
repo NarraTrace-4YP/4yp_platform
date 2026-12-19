@@ -312,14 +312,18 @@ schema:
     model:
       type: string
       description: "Which model builds the wiki (the LLM gateway's catalogue: MODELS
-        in gateway/sessions.py). Since 1 Dec 2026 there is one:
-        qwen-27b-bf16-graphs, full precision on two GPUs with CUDA graphs, which
-        is also the default (the others were removed for giving worse wikis).
-        Your WeKnora entry is made if you have none."
+        in gateway/sessions.py). qwen-27b-bf16-graphs (the default) runs on your
+        Blythe account, full precision on two GPUs with CUDA graphs. The claude-*
+        models (19 Dec 2026) go to Anthropic's API with the team's key: no wait
+        for GPUs, but every call is paid for from the team's credit (the gateway's
+        /usage shows the estimated cost). Your WeKnora entry is made if you have none."
       default: default
       enum:
         - default
         - qwen-27b-bf16-graphs
+        - claude-opus-5-5
+        - claude-sonnet-5-5
+        - claude-haiku-5-5
     name:
       type: string
       description: "A name for this wiki (shown in WeKnora and the O2 app). Empty:

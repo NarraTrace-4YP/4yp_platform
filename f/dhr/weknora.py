@@ -323,6 +323,12 @@ class WeKnora:
 
     @staticmethod
     def _describe(model: dict) -> str:
+        if model.get("provider") == "claude":
+            return (
+                f"{model['model']} through the NarraTrace LLM gateway and Anthropic's API (the"
+                " team's key; every call is paid for). Made and kept up to date by the O2"
+                " pipeline: nothing to change here."
+            )
         return (
             f"{model['model']} through the NarraTrace LLM gateway, on your own Blythe account."
             " Made and kept up to date by the O2 pipeline: nothing to change here."

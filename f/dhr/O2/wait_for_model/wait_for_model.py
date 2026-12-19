@@ -34,6 +34,9 @@ EXPLAINED = {
 def main(model: str = "default"):
     """model: the gateway's key for the build's model (check_setup's "model")."""
     status = gateway_refresh(model)
+    if status.get("provider") == "claude" and not status.get("run_id"):
+        # Claude models (19 Dec 2026) have no job: they are ready unless the key is missing.
+        raise RuntimeError(f"The Claude model can't be used: {status.get('last_failure')}.")
     if status.get("last_failure") and not status.get("run_id"):
         raise RuntimeError(
             f"Your model job on Blythe failed: {status['last_failure']}. Fix that (see the job's"

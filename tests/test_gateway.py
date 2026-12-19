@@ -524,13 +524,15 @@ def test_a_call_that_timed_out_doesn_t_break_the_session(setup):
     assert gateway.sessions[("ks0610", MODEL)].thread.is_alive()
 
 
-def test_the_only_model_is_full_precision_qwen_with_cuda_graphs(setup):
-    """qwen-27b-bf16-graphs (1 Dec 2026: the only model left): Qwen3.8-27B in BF16 on two
-    L40s, CUDA graphs on (no enforce_eager), and 131,072-token prompts."""
+def test_the_only_blythe_model_is_full_precision_qwen_with_cuda_graphs(setup):
+    """qwen-27b-bf16-graphs (1 Dec 2026: the only Blythe model left): Qwen3.8-27B in BF16 on
+    two L40s, CUDA graphs on (no enforce_eager), and 131,072-token prompts. The other models
+    are Claude's, through Anthropic's API (19 Dec 2026, test_claude.py)."""
     client, accounts, gateway = setup
     assert chat(client, model="default").status_code == 200
     ((run_id, run),) = accounts["ks0610"].runs.items()
-    assert MODEL == "qwen-27b-bf16-graphs" and set(MODELS) == {MODEL}
+    assert MODEL == "qwen-27b-bf16-graphs"
+    assert {k for k, m in MODELS.items() if m.get("provider", "blythe") == "blythe"} == {MODEL}
     assert accounts["ks0610"].resources[run_id] == {"gpus": 2, "mem_gb": 120}
     request = run["request"]
     assert request["model"] == "Qwen/Qwen3.8-27B" and request["max_model_len"] == 131072
@@ -556,7 +558,7 @@ def test_removed_models_lead_to_the_one_left(setup):
     listed = client.get("/v1/models", headers={"Authorization": "Bearer tok-ks"}).json()
     assert listed["default"] == "qwen-27b-bf16-graphs"
     assert listed["retired"] == RETIRED
-    assert listed["data"] == [
+    assert listed["data"][0] == (
         {
             "id": "qwen-27b-bf16-graphs",
             "object": "model",
@@ -566,7 +568,13 @@ def test_removed_models_lead_to_the_one_left(setup):
             "context_window": 131072,
             "concurrency": 64,
             "gpus": 2,
+            "provider": "blythe",
         }
+    )
+    assert [m["id"] for m in listed["data"][1:]] == [
+        "claude-opus-5-5",
+        "claude-sonnet-5-5",
+        "claude-haiku-5-5",
     ]
 
 

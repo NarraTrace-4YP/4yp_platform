@@ -82,6 +82,49 @@ MODELS = {
         "mem_gb": 120,
         "engine": {"tensor_parallel_size": 2, "disable_custom_all_reduce": True},
     },
+    # Claude through Anthropic's API (19 Dec 2026, Rowan: "add the option for claude API
+    # alongside the other models"). No Blythe job: calls go straight to the API with the team's
+    # key (ANTHROPIC_API_KEY on the gateway service), so they are answered at once, but every
+    # token is paid for (prices below, US$ per million tokens, used for the cost each call
+    # records). gateway/claude.py does the work. max_num_seqs is WeKnora's concurrency limit
+    # for the entry; the API's own rate limits (by account tier) still apply, and the gateway
+    # waits and retries when it hits them.
+    "claude-opus-5-5": {
+        "label": "Claude Opus 5.5 (API)",
+        "model": "claude-opus-5-5",
+        "provider": "claude",
+        "max_model_len": 1_000_000,
+        "max_num_seqs": 16,
+        "gpus": 0,
+        "prices": {"input": 4.0, "output": 20.0, "cache_read": 0.20, "cache_write": 5.0},
+    },
+    "claude-sonnet-5-5": {
+        "label": "Claude Sonnet 5.5 (API)",
+        "model": "claude-sonnet-5-5",
+        "provider": "claude",
+        "max_model_len": 1_000_000,
+        "max_num_seqs": 16,
+        "gpus": 0,
+        "prices": {"input": 2.0, "output": 10.0, "cache_read": 0.10, "cache_write": 2.5},
+    },
+    "claude-haiku-5-5": {
+        "label": "Claude Haiku 5.5 (API)",
+        "model": "claude-haiku-5-5",
+        "provider": "claude",
+        "max_model_len": 1_000_000,
+        "max_num_seqs": 16,
+        "gpus": 0,
+        # Prompts over 100,000 tokens cost more (long_*).
+        "prices": {
+            "input": 0.10,
+            "output": 0.50,
+            "cache_read": 0.01,
+            "cache_write": 0.125,
+            "long_above": 100_000,
+            "long_input": 0.50,
+            "long_output": 2.50,
+        },
+    },
 }
 # Models the gateway no longer runs (1 Dec 2026), and the one a call naming them now gets.
 RETIRED = {
@@ -103,8 +146,14 @@ def describe(key: str) -> dict:
         "model": m["model"],
         "context_window": m["max_model_len"],
         "concurrency": m["max_num_seqs"],
-        "gpus": m["gpus"] or 1,
+        "gpus": m["gpus"] if is_api(key) else (m["gpus"] or 1),
+        "provider": m.get("provider", "blythe"),  # "claude": Anthropic's API, no Blythe job
     }
+
+
+def is_api(key: str) -> bool:
+    """Whether a model is answered by an outside API (Claude) rather than a job on Blythe."""
+    return MODELS[key].get("provider") == "claude"
 
 
 @dataclasses.dataclass
@@ -132,6 +181,15 @@ class Settings:
     answer_cache_size: int = 5000  # answers can be long: this bounds the memory used
     max_failed_starts: int = 2
     max_errors: int = 3  # Blythe errors in a row before waiting calls are failed
+    # Claude models (gateway/claude.py). effort: how hard Claude thinks (low, medium, high,
+    # xhigh, max; more effort = better answers but more tokens paid for). thinking_tokens is
+    # added to each call's max_tokens, since Claude's thinking counts against it. concurrency:
+    # calls sent to the API at once per person and model. max_retries: the SDK's retries of a
+    # rate-limited or overloaded call, with its own back-off.
+    claude_effort: str = "medium"
+    claude_thinking_tokens: int = 16000
+    claude_concurrency: int = 16
+    claude_max_retries: int = 8
 
     def __post_init__(self):
         # An .env still naming a removed model (e.g. GATEWAY_DEFAULT_MODEL=qwen-27b-bf16) gets

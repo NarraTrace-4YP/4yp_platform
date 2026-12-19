@@ -193,7 +193,10 @@ def to_completion(result: dict, model: str, had_tools: bool) -> dict:
         finish = "stop"
     else:
         text = result.get("text") or ""
-        content, calls = parse_tool_calls(text) if had_tools else (text, [])
+        if result.get("tool_calls"):  # already in OpenAI's shape (Claude: gateway/claude.py)
+            content, calls = text or None, result["tool_calls"]
+        else:
+            content, calls = parse_tool_calls(text) if had_tools else (text, [])
         message["content"] = content
         if calls:
             message["tool_calls"] = calls
