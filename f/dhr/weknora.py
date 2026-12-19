@@ -505,6 +505,14 @@ class WeKnora:
         on). WeKnora queues it (a summary that already failed is refreshed in the background)."""
         return _data(self.request("POST", f"/knowledge/{knowledge_id}/regenerate-summary", json={}))
 
+    def redo_missing(self, knowledge_id: str) -> int:
+        """Queues again only the calls of one finished document that did not finish (its
+        summary, the knowledge graph of single chunks), leaving everything done alone. Returns
+        how many were queued; 0 means WeKnora found none. Our WeKnora build only
+        (server/weknora-app, 19 Dec 2026); f/dhr/O2/completeness.py uses it."""
+        data = _data(self.request("POST", f"/knowledge/{knowledge_id}/redo-missing", json={}))
+        return int((data or {}).get("queued") or 0)
+
     # --- the wiki -----------------------------------------------------------------------
 
     def wiki_stats(self, kb_id: str) -> dict:

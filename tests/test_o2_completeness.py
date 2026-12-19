@@ -88,6 +88,8 @@ class FakeWeKnora:
     def __init__(self):
         self.reparsed = []
         self.summaries = []
+        self.redone = []
+        self.unfinished = {}  # knowledge id -> calls WeKnora would queue again
 
     def reparse(self, knowledge_id):
         self.reparsed.append(knowledge_id)
@@ -96,6 +98,12 @@ class FakeWeKnora:
     def regenerate_summary(self, knowledge_id):
         self.summaries.append(knowledge_id)
         return {}
+
+    def redo_missing(self, knowledge_id):
+        self.redone.append(knowledge_id)
+        if self.unfinished is None:
+            raise RuntimeError("404 page not found")
+        return self.unfinished.get(knowledge_id, 0)
 
 
 def test_missing_work_is_found_per_review(conn):
@@ -155,6 +163,54 @@ def test_a_review_still_missing_work_after_the_limit_fails_the_build(conn):
     assert not stuck["complete"] and [r["doc_id"] for r in stuck["gave_up"]] == ["R2"]
     assert wk.reparsed == ["k2", "k2"]
     assert "R2 (no summary page in the wiki)" in completeness.describe(stuck["gave_up"])
+
+
+def test_only_the_missed_calls_of_a_review_are_repeated(conn):
+    save_pages(conn, [("R1", "k1"), ("R2", "k2"), ("R3", "k3")])
+    conn.execute("UPDATE wiki.documents SET parse_status = 'completed' WHERE instance_id = 'c1'")
+    later = datetime.now(timezone.utc) + timedelta(minutes=5)
+    dead_letter(conn, "chunk:extract", "k1", later)  # one graph chunk given up on
+    dead_letter(conn, "chunk:extract", "k2", later)  # a chunk and the summary
+    dead_letter(conn, "summary:generation", "k2", later)
+    conn.execute(  # failed over a stuck counter, with all its pages written
+        "UPDATE wiki.documents SET parse_status = 'failed', error_message = 'task stuck in"
+        " finalizing' WHERE instance_id = 'c1' AND doc_id = 'R3'"
+    )
+    wk = FakeWeKnora()
+    wk.unfinished = {"k1": 1, "k2": 2}  # WeKnora finds no unfinished call for k3
+    first = completeness.settle(conn, wk, "c1", "kb1", wconn=conn)
+    by_doc = {r["doc_id"]: r["redo"] for r in first["rerun"]}
+    assert by_doc == {"R1": "calls", "R2": "calls", "R3": "review"}
+    assert wk.redone == ["k1", "k2", "k3"] and wk.reparsed == ["k3"]  # k3: the whole review
+    assert wk.summaries == ["k2"]
+    saved = dict(
+        conn.execute("SELECT doc_id, redo FROM wiki.repairs WHERE instance_id = 'c1'").fetchall()
+    )
+    assert saved == by_doc
+    assert "R1 (missed calls only: WeKnora gave up on chunk:extract" in completeness.describe(
+        first["rerun"]
+    )
+
+    # A dropped wiki step or a missing summary page still means the whole review.
+    conn.execute("DELETE FROM task_dead_letters")
+    dead_letter(conn, "wiki:ingest", "k1", later + timedelta(hours=1))
+    conn.execute("UPDATE wiki.documents SET parse_status = 'completed' WHERE instance_id = 'c1'")
+    second = completeness.settle(conn, wk, "c1", "kb1", wconn=conn)
+    assert {r["doc_id"]: r["redo"] for r in second["rerun"]} == {"R1": "review"}
+
+    # An older WeKnora build without redo-missing: the whole review, as before.
+    wk.unfinished = None
+    conn.execute("DELETE FROM task_dead_letters")
+    dead_letter(conn, "chunk:extract", "k2", later + timedelta(hours=2))
+    third = completeness.settle(conn, wk, "c1", "kb1", wconn=conn)
+    assert {r["doc_id"]: r["redo"] for r in third["rerun"]} == {"R2": "review"}
+    assert wk.reparsed == ["k3", "k1", "k2"]
+
+    # Nothing is accepted as missing: out of re-runs, the build fails.
+    conn.execute("DELETE FROM task_dead_letters")
+    dead_letter(conn, "chunk:extract", "k2", later + timedelta(hours=3))
+    stuck = completeness.settle(conn, wk, "c1", "kb1", max_reruns=2, wconn=conn)
+    assert not stuck["complete"] and [r["doc_id"] for r in stuck["gave_up"]] == ["R2"]
 
 
 def test_calls_sent_again_and_answered_are_not_counted_as_never_answered(conn):
@@ -350,7 +406,7 @@ def test_hours_without_a_model_answer_are_a_warning(conn, monkeypatch):
     result = check_wiki.main("c1", stall_hours=6)
     assert not result["done"] and result["model_stalled"]["hours"] >= 10
     # Only calls since the last one copied (with a little overlap) are fetched.
-    assert asked == [pytest.approx(now - 600, abs=1)]
+    assert asked == [pytest.approx(now - 7200, abs=1)]
     (note,) = conn.execute(
         "SELECT status_note FROM wiki.instances WHERE instance_id = 'c1'"
     ).fetchone()
@@ -363,3 +419,20 @@ def test_hours_without_a_model_answer_are_a_warning(conn, monkeypatch):
         "SELECT status_note FROM wiki.instances WHERE instance_id = 'c1'"
     ).fetchone()
     assert note is None
+
+
+def test_an_undated_dropped_wiki_step_counts_until_the_review_runs_again(conn):
+    """16 Dec 2026: WeKnora saved dropped wiki steps with no time (year 1), and the check took
+    them for work from before the review last ran, so reviews that lost their wiki step but
+    kept a summary page were never run again."""
+    save_pages(conn, [("R1", "k1"), ("R2", "k2"), ("R3", "k3")])
+    conn.execute("UPDATE wiki.documents SET parse_status = 'completed' WHERE instance_id = 'c1'")
+    dead_letter(conn, "wiki:ingest", "k1", datetime(1, 1, 1, tzinfo=timezone.utc))
+    wk = FakeWeKnora()
+    first = completeness.settle(conn, wk, "c1", "kb1", wconn=conn)
+    assert not first["complete"] and wk.reparsed == ["k1"]
+    assert [r["doc_id"] for r in first["rerun"]] == ["R1"]
+
+    # Once R1 has run again, the undated record can't be told from the old work: it is done.
+    assert completeness.settle(conn, wk, "c1", "kb1", wconn=conn)["complete"]
+    assert wk.reparsed == ["k1"]

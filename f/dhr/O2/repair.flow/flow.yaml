@@ -21,7 +21,7 @@ value:
             expr: flow_input.instance_id
           max_reruns:
             type: javascript
-            expr: flow_input.max_reruns ?? 3
+            expr: flow_input.max_reruns ?? 6
         path: f/dhr/O2/repair_wiki/repair_wiki
       stop_after_if:
         expr: result.nothing_to_do === true
@@ -65,7 +65,7 @@ value:
                   value: 2
                 max_reruns:
                   type: javascript
-                  expr: flow_input.max_reruns ?? 3
+                  expr: flow_input.max_reruns ?? 6
               path: f/dhr/O2/check_wiki/check_wiki
             retry:
               constant:
@@ -80,7 +80,7 @@ value:
             timeout:
               type: static
               value: 1800
-        max_duration_secs: 604800
+        max_duration_secs: 5184000
         skip_failures: false
     - id: to_neo4j
       summary: Copy the repaired wiki and its knowledge graph into the analysis graph
@@ -122,7 +122,7 @@ schema:
       type: integer
       description: Times one review may be run again (earlier re-runs count) before
         the build fails instead, naming it.
-      default: 3
+      default: 6
     check_every_minutes:
       type: integer
       description: Minutes between checks.

@@ -23,8 +23,22 @@ building. Only the summary is redone (POST /knowledge/{id}/regenerate-summary) f
 whose only missing work is WeKnora's summary of it (12 Dec 2026): on 9 Dec the DHRC-100 build
 was 99% done when 76 reviews were run again from scratch, many of them for nothing but that
 summary, which threw away their finished knowledge graph and wiki work and sent tens of
-thousands of calls back to a model then waiting days for a GPU. A review still missing work after MAX_RERUNS re-runs fails the build, saying
-which reviews and why, rather than counting it built.
+thousands of calls back to a model then waiting days for a GPU. A review still missing work
+after MAX_RERUNS re-runs fails the build, saying which reviews and why, rather than counting
+it built.
+
+Only the missed calls are repeated (19 Dec 2026). Problem: the 14 Dec DHRC-100 build failed
+after five days with 93 of 100 reviews complete; several of the seven it gave up on were
+missing only the knowledge graph of a few chunks or had been failed by WeKnora over a
+stuck counter, and each time the whole review was run again (hundreds of calls), which
+could go wrong somewhere new. Rowan: "why can't I just repeat the calls that are
+malformed/missed?" and "it shouldn't be missing any chunks". Solution: our WeKnora build
+has POST /knowledge/{id}/redo-missing, which queues again only a review's calls that did
+not finish (its summary, the knowledge graph of single chunks) and leaves the rest alone. A
+review whose gaps are of that kind gets that ("calls" in wiki.repairs.redo); if WeKnora
+finds no unfinished call to queue, or the review has no summary page or lost its wiki step,
+the whole review is run again as before. Nothing is ever accepted as missing: a review
+still missing anything after MAX_RERUNS re-runs fails the build.
 
 Reading task_dead_letters needs the pipeline's database login to read two tables of
 WeKnora's database (postgres/weknora-init.sh grants it). If it can't, the other two checks
@@ -36,11 +50,16 @@ from __future__ import annotations
 import json
 from datetime import timezone
 
-MAX_RERUNS = 3  # times one review is run again before the build fails instead
+# Times one review is run again before the build fails instead. 6 (19 Dec 2026; was 3): the
+# 14 Dec DHRC-100 build spent its three on faults since fixed in our WeKnora build.
+MAX_RERUNS = 6
 
 # WeKnora's task for a review's summary (its description; not the wiki's summary page, which
 # the wiki step writes). Work given up on of this kind alone is redone by itself.
 SUMMARY_TASK = "summary:generation"
+# WeKnora's task for the knowledge graph of one chunk of a review. Work of these two kinds
+# can be queued again by itself (redo-missing).
+GRAPH_TASK = "chunk:extract"
 
 
 def weknora_db():
@@ -94,7 +113,7 @@ def find_gaps(conn, instance_id: str, kb_id: str, wconn=None) -> dict:
     by_knowledge = {}
     gaps: dict[str, dict] = {}
 
-    def gap(doc_id, knowledge_id, reruns, reason, summary_only=False):
+    def gap(doc_id, knowledge_id, reruns, reason, summary_only=False, calls_only=False):
         entry = gaps.setdefault(
             doc_id,
             {
@@ -103,12 +122,16 @@ def find_gaps(conn, instance_id: str, kb_id: str, wconn=None) -> dict:
                 "reasons": [],
                 "reruns": reruns,
                 "redo": "summary",
+                "summary": False,  # its summary was given up on (among other things)
             },
         )
+        entry["summary"] = entry["summary"] or summary_only
         if reason not in entry["reasons"]:
             entry["reasons"].append(reason)
-        if not summary_only:
-            entry["redo"] = "review"  # anything but the summary: run the whole review again
+        if not calls_only:
+            entry["redo"] = "review"  # e.g. no wiki pages: run the whole review again
+        elif not summary_only and entry["redo"] == "summary":
+            entry["redo"] = "calls"  # queue only its unfinished calls again
 
     for doc_id, knowledge_id, failed, error, created, has_summary, rerun_at, reruns in docs:
         since = rerun_at or created
@@ -117,7 +140,14 @@ def find_gaps(conn, instance_id: str, kb_id: str, wconn=None) -> dict:
             gap(doc_id, None, reruns, "never uploaded to WeKnora")
             continue
         if failed:
-            gap(doc_id, knowledge_id, reruns, f"failed in WeKnora: {(error or '?')[:200]}")
+            # Often one call that ran out of tries, or a stuck counter: try its calls first.
+            gap(
+                doc_id,
+                knowledge_id,
+                reruns,
+                f"failed in WeKnora: {(error or '?')[:200]}",
+                calls_only=True,
+            )
         if not has_summary:
             gap(doc_id, knowledge_id, reruns, "no summary page in the wiki")
 
@@ -136,6 +166,15 @@ def find_gaps(conn, instance_id: str, kb_id: str, wconn=None) -> dict:
                 continue
             doc_id, since, reruns = found
             failed_at = letter["failed_at"]
+            if failed_at is not None and failed_at.year < 2000:
+                # Undated (16 Dec 2026): until our patch's nt4 image, WeKnora saved a dropped wiki
+                # step ("exceeded wikiMaxFailRetries") with no time (year 1), so this check took
+                # it for work from before the review last ran and skipped it: 38 reviews of the
+                # 14 Dec DHRC-100 build lost their wiki step that way and were never rerun. An
+                # undated record counts unless the review has been run again since it began.
+                if reruns:
+                    continue
+                failed_at = None
             if failed_at is not None and failed_at.tzinfo is None:
                 failed_at = failed_at.replace(tzinfo=timezone.utc)  # WeKnora writes UTC
             if since is not None and failed_at is not None and failed_at < since:
@@ -146,6 +185,7 @@ def find_gaps(conn, instance_id: str, kb_id: str, wconn=None) -> dict:
                 reruns,
                 f"WeKnora gave up on {letter['task_type']}: {(letter['error'] or '?')[:160]}",
                 summary_only=letter["task_type"] == SUMMARY_TASK,
+                calls_only=letter["task_type"] in (SUMMARY_TASK, GRAPH_TASK),
             )
     return {
         "reviews": sorted(gaps.values(), key=lambda g: g["doc_id"]),
@@ -156,8 +196,9 @@ def find_gaps(conn, instance_id: str, kb_id: str, wconn=None) -> dict:
 
 def rerun(conn, wk, instance_id: str, reviews: list[dict]) -> int:
     """Runs each review again in WeKnora and records it in wiki.repairs. Returns the round.
-    A review with review["redo"] == "summary" only has its summary made again; any other is
-    run through WeKnora again from the start."""
+    A review with review["redo"] == "summary" only has its summary made again, and one with
+    "calls" only its unfinished calls queued again (changed here to "review" when WeKnora has
+    none to queue); any other is run through WeKnora again from the start."""
     (last,) = conn.execute(
         "SELECT coalesce(max(round), 0) FROM wiki.repairs WHERE instance_id = %s",
         (instance_id,),
@@ -166,10 +207,20 @@ def rerun(conn, wk, instance_id: str, reviews: list[dict]) -> int:
     for review in reviews:
         if not review["knowledge_id"]:
             continue
+        if review.get("redo") == "calls":
+            try:
+                queued = wk.redo_missing(review["knowledge_id"])
+            except Exception as error:  # noqa: BLE001 - e.g. an older WeKnora build
+                print(f"{review['doc_id']}: can't queue only its calls again ({error})", flush=True)
+                queued = 0
+            if not queued:
+                review["redo"] = "review"
+            elif review.get("summary"):
+                wk.regenerate_summary(review["knowledge_id"])
         summary_only = review.get("redo") == "summary"
         if summary_only:
             wk.regenerate_summary(review["knowledge_id"])
-        else:
+        elif review.get("redo") != "calls":
             wk.reparse(review["knowledge_id"])
         conn.execute(
             "INSERT INTO wiki.repairs (instance_id, round, doc_id, knowledge_id, reasons, redo)"
@@ -225,11 +276,13 @@ def settle(
     return {**result, "complete": False, "rerun": reviews, "round": round_}
 
 
+_REDO_NOTE = {"summary": "summary only: ", "calls": "missed calls only: "}
+
+
 def describe(reviews: list[dict], limit: int = 5) -> str:
     """'Maria - Norfolk ... (no summary page in the wiki); ...' for a status note."""
     shown = [
-        f"{r['doc_id']} ({'summary only: ' if r.get('redo') == 'summary' else ''}"
-        f"{'; '.join(r['reasons'])[:200]})"
+        f"{r['doc_id']} ({_REDO_NOTE.get(r.get('redo'), '')}{'; '.join(r['reasons'])[:200]})"
         for r in reviews[:limit]
     ]
     more = f"; and {len(reviews) - limit} more" if len(reviews) > limit else ""

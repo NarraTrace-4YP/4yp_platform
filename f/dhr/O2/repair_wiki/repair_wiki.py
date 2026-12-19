@@ -35,7 +35,7 @@ from ..completeness import describe, settle
 from ..wiki_store import builds_in_use, entry_lock, get_instance, release_build, runner, set_status
 
 
-def main(instance_id: str, max_reruns: int = 3):
+def main(instance_id: str, max_reruns: int = 6):
     """instance_id: the build, as the O2 app shows it (wiki-...). max_reruns: times one review
     may be run again before the build fails instead (counting earlier re-runs)."""
     wk = WeKnora()
