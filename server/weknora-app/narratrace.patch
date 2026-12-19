@@ -41,6 +41,950 @@ index 57f7733..107cea0 100644
    ]
  }`
  
+diff --git a/internal/application/service/chat_pipeline/extract_entity.go b/internal/application/service/chat_pipeline/extract_entity.go
+index 9f43819..b00d8cc 100644
+--- a/internal/application/service/chat_pipeline/extract_entity.go
++++ b/internal/application/service/chat_pipeline/extract_entity.go
+@@ -192,14 +192,22 @@ func (e *Extractor) Extract(ctx context.Context, content string) (*types.GraphDa
+ 	// logger.Debugf(ctx, "chat user: %s", generator.User(ctx, content))
+ 
+ 	modelCtx := types.WithLLMCallMetadata(ctx, "entity_extraction", "")
+-	chatResponse, err := e.chat.Chat(modelCtx, generator.Render(ctx, content), e.chatOpt)
+-	if err != nil {
+-		logger.Errorf(ctx, "failed to chat: %v", err)
+-		return nil, err
+-	}
++	// NarraTrace (narratrace_lenient_json.go): an answer that can't be read is asked for
++	// again, up to narratraceGraphAsks times, before the task fails.
++	base := generator.Render(ctx, content)
++	messages, opt := base, *e.chatOpt
++	var graph *types.GraphData
++	for ask := 1; ; ask++ {
++		chatResponse, err := e.chat.Chat(modelCtx, messages, &opt)
++		if err != nil {
++			logger.Errorf(ctx, "failed to chat: %v", err)
++			return nil, err
++		}
+ 
+-	graph, err := e.formater.ParseGraph(ctx, chatResponse.Content)
+-	if err != nil {
++		graph, err = e.formater.ParseGraph(ctx, chatResponse.Content)
++		if err == nil {
++			break
++		}
+ 		if errors.Is(err, ErrModelDeclined) && !modelStoppedOnItsOwn(chatResponse.FinishReason) {
+ 			// The output budget ran out (or the stream broke) before any JSON
+ 			// was written, e.g. the model spent it on prose "Step 1/Step 2"
+@@ -208,8 +216,13 @@ func (e *Extractor) Extract(ctx context.Context, content string) (*types.GraphDa
+ 			err = fmt.Errorf("graph extraction stopped before JSON (finish_reason=%q): %v",
+ 				chatResponse.FinishReason, err)
+ 		}
+-		logger.Errorf(ctx, "failed to parse graph: %v", err)
+-		return nil, err
++		if ask >= narratraceGraphAsks {
++			logger.Errorf(ctx, "failed to parse graph after %d ask(s): %v", ask, err)
++			return nil, err
++		}
++		logger.Warnf(ctx, "graph extraction: answer %d of %d could not be used (%v); asking again",
++			ask, narratraceGraphAsks, err)
++		messages, opt = narratraceAskAgain(base, opt, ask, chatResponse.FinishReason, err)
+ 	}
+ 	// e.RemoveUnknownRelation(ctx, graph)
+ 	return graph, nil
+@@ -404,6 +417,15 @@ func (f *Formater) parseOutput(ctx context.Context, text string) ([]map[string]i
+ 	var err error
+ 	if f.formatType == FormatTypeJSON {
+ 		err = json.Unmarshal([]byte(content), &parsed)
++		if err != nil {
++			// NarraTrace (narratrace_lenient_json.go): complete objects not inside one list
++			// are read as that list, only when the answer holds nothing else.
++			if objects, nothingElse := narratraceSalvageObjects(content); nothingElse && len(objects) > 0 {
++				logger.Warnf(ctx, "graph extraction: answer was not one JSON value (%v); read its %d object(s) as a list",
++					err, len(objects))
++				parsed, err = objects, nil
++			}
++		}
+ 	}
+ 	if err != nil {
+ 		// Distinguish "the model answered in prose" (e.g. it declined to
+diff --git a/internal/application/service/chat_pipeline/narratrace_lenient_json.go b/internal/application/service/chat_pipeline/narratrace_lenient_json.go
+new file mode 100644
+index 0000000..14f881a
+--- /dev/null
++++ b/internal/application/service/chat_pipeline/narratrace_lenient_json.go
+@@ -0,0 +1,123 @@
++package chatpipeline
++
++// NarraTrace change to WeKnora v0.9.0 (19 Dec 2026): a knowledge-graph answer that can't be
++// read is asked for again, and nothing of an answer is ever left out.
++//
++// Problem: in the DHRC-100 build of 14-19 Dec, WeKnora gave up on knowledge-graph chunks with
++// "failed to parse JSON content: invalid character ',' after top-level value" (the model
++// wrote its objects one after another instead of inside one list), "unexpected end of JSON
++// input" (the answer reached its length limit part-way through an object) and "invalid
++// character ']' after object key:value pair" (one malformed object). Why it matters: the LLM
++// gateway answers a repeated prompt from its 3-hour cache, so all 4 tries of such a chunk got
++// the same answer and failed the same way; the chunk was dropped, and the pipeline ran the
++// whole review again (hundreds of calls) for it, three times, then failed the build.
++// Rowan (19 Dec): "it shouldn't be missing any chunks". Fix, in two parts:
++//
++//   - An answer whose objects are all complete but not inside one list is read as that list.
++//     Nothing is lost: if anything else is in the answer (a cut-off or malformed object, other
++//     text), it is not read this way.
++//   - Any other unreadable answer, and an answer in prose, is asked for again within the same
++//     task, up to narratraceGraphAsks times. Each ask differs from the last (it says which ask
++//     it is), so the gateway's cache can't answer it with the same text, and an answer that
++//     reached its length limit is given twice the room. Only when every ask fails does the
++//     task fail, to be retried by the queue (which asks afresh) and, in the end, reported by
++//     the pipeline as a build with work missing.
++
++import (
++	"encoding/json"
++	"fmt"
++	"strings"
++	"time"
++
++	"github.com/Tencent/WeKnora/internal/models/chat"
++)
++
++// narratraceGraphAsks is how many times one task asks the model for a chunk's graph.
++const narratraceGraphAsks = 4
++
++// narratraceGraphMaxTokens is the most room an answer is given (the model's reply allowance).
++const narratraceGraphMaxTokens = 32768
++
++// narratraceAskAgain returns the messages and options for the next ask: the same question
++// with a note saying why it is asked again. The note makes the prompt new to the gateway's
++// answer cache.
++func narratraceAskAgain(
++	base []chat.Message, opt chat.ChatOptions, ask int, finishReason string, problem error,
++) ([]chat.Message, chat.ChatOptions) {
++	if IsLengthFinishReason(strings.ToLower(strings.TrimSpace(finishReason))) &&
++		opt.MaxTokens < narratraceGraphMaxTokens {
++		opt.MaxTokens *= 2
++		if opt.MaxTokens > narratraceGraphMaxTokens {
++			opt.MaxTokens = narratraceGraphMaxTokens
++		}
++	}
++	messages := append([]chat.Message(nil), base...)
++	last := len(messages) - 1
++	messages[last].Content += fmt.Sprintf(
++		"\n\n(Ask %d, reference %d. An earlier answer to this question could not be used: %s."+
++			" Answer again, completely, in exactly the format asked for above: one valid JSON"+
++			" value and nothing else.)",
++		ask+1, time.Now().UnixNano(), previewDeclinedText(problem.Error()))
++	return messages, opt
++}
++
++// narratraceSalvageObjects returns the complete JSON objects found in text, outermost only,
++// in order, and whether they are all there is: false when the text also holds a cut-off or
++// malformed object, or anything but commas, list brackets and space between the objects.
++func narratraceSalvageObjects(text string) (objects []interface{}, nothingElse bool) {
++	var out []interface{}
++	nothingElse = true
++	depth, start := 0, -1
++	inString, escaped := false, false
++	for i := 0; i < len(text); i++ {
++		c := text[i]
++		if inString {
++			switch {
++			case escaped:
++				escaped = false
++			case c == '\\':
++				escaped = true
++			case c == '"':
++				inString = false
++			}
++			continue
++		}
++		switch c {
++		case '"':
++			if depth > 0 {
++				inString = true
++			} else {
++				nothingElse = false
++			}
++		case '{':
++			if depth == 0 {
++				start = i
++			}
++			depth++
++		case '}':
++			if depth == 0 {
++				nothingElse = false
++				continue
++			}
++			depth--
++			if depth == 0 {
++				var object map[string]interface{}
++				if json.Unmarshal([]byte(text[start:i+1]), &object) != nil {
++					nothingElse = false
++				} else if len(object) > 0 {
++					out = append(out, object)
++				}
++				start = -1
++			}
++		case ',', '[', ']', ' ', '\t', '\r', '\n':
++		default:
++			if depth == 0 {
++				nothingElse = false
++			}
++		}
++	}
++	if depth != 0 || inString {
++		nothingElse = false
++	}
++	return out, nothingElse
++}
+diff --git a/internal/application/service/chat_pipeline/narratrace_lenient_json_test.go b/internal/application/service/chat_pipeline/narratrace_lenient_json_test.go
+new file mode 100644
+index 0000000..78c1218
+--- /dev/null
++++ b/internal/application/service/chat_pipeline/narratrace_lenient_json_test.go
+@@ -0,0 +1,109 @@
++package chatpipeline
++
++import (
++	"context"
++	"errors"
++	"testing"
++
++	"github.com/Tencent/WeKnora/internal/models/chat"
++	"github.com/Tencent/WeKnora/internal/types"
++)
++
++func TestSalvageObjects(t *testing.T) {
++	cases := []struct {
++		name        string
++		text        string
++		want        int
++		nothingElse bool
++	}{
++		{"objects one after another", `{"entity": "Police"}, {"entity": "GP"}`, 2, true},
++		{"a list, then more after it", `[{"entity": "Police"}, {"entity": "GP"}], {"entity": "IDVA"}`, 3, true},
++		{"cut off part-way", `[{"entity": "Police"}, {"entity": "GP", "entity_attributes": ["sur`, 1, false},
++		{"one malformed object", `[{"entity": "Police"}, {"entity": "GP" ]}, {"entity": "IDVA"}]`, 2, false},
++		{"braces inside strings", `{"entity": "a } b { c \" }"}, {"entity": "GP"}`, 2, true},
++		{"nested objects count once", `{"entity": {"name": "Police"}}`, 1, true},
++		{"text between objects", `{"entity": "Police"} and {"entity": "GP"}`, 2, false},
++		{"prose", `Sorry, there is nothing to extract.`, 0, false},
++	}
++	for _, c := range cases {
++		got, nothingElse := narratraceSalvageObjects(c.text)
++		if len(got) != c.want || nothingElse != c.nothingElse {
++			t.Errorf("%s: %d object(s), nothing else %v; want %d, %v", c.name, len(got), nothingElse, c.want, c.nothingElse)
++		}
++	}
++}
++
++// Complete objects outside a list are read; an answer with anything missing is refused.
++func TestParseGraphNeverLeavesPartOfAnAnswerOut(t *testing.T) {
++	f := NewFormater()
++	node, attrs := f.nodePrefix, f.nodePrefix+f.attributeSuffix
++	answer := `{"` + node + `": "Police", "` + attrs + `": ["attended"]}, {"` + node + `": "GP", "` + attrs + `": ["saw her"]}`
++	graph, err := f.ParseGraph(context.Background(), "```json\n"+answer+"\n```")
++	if err != nil || len(graph.Node) != 2 {
++		t.Fatalf("objects one after another: %v node(s), err %v; want 2, nil", graph, err)
++	}
++	cut := `[{"` + node + `": "Police", "` + attrs + `": ["attended"]}, {"` + node + `": "GP", "` + attrs + `": ["saw`
++	if _, err := f.ParseGraph(context.Background(), "```json\n"+cut); err == nil || errors.Is(err, ErrModelDeclined) {
++		t.Fatalf("cut-off answer: err = %v, want a parse error", err)
++	}
++	if _, err := f.ParseGraph(context.Background(), "Sorry, nothing to extract."); !errors.Is(err, ErrModelDeclined) {
++		t.Fatalf("prose: err = %v, want ErrModelDeclined", err)
++	}
++}
++
++// scriptedGraphChat answers each ask with the next canned response and keeps what it was sent.
++type scriptedGraphChat struct {
++	fixedChat
++	answers []*types.ChatResponse
++	prompts []string
++	budgets []int
++}
++
++func (c *scriptedGraphChat) Chat(_ context.Context, m []chat.Message, o *chat.ChatOptions) (*types.ChatResponse, error) {
++	c.prompts = append(c.prompts, m[len(m)-1].Content)
++	c.budgets = append(c.budgets, o.MaxTokens)
++	i := len(c.prompts) - 1
++	if i >= len(c.answers) {
++		i = len(c.answers) - 1
++	}
++	return c.answers[i], nil
++}
++
++// An unreadable answer is asked for again with a different prompt (so the gateway's cache
++// can't repeat it) and, when it was cut off, with twice the room.
++func TestExtractAsksAgainWhenTheAnswerCannotBeRead(t *testing.T) {
++	f := NewFormater()
++	node, attrs := f.nodePrefix, f.nodePrefix+f.attributeSuffix
++	good := "```json\n[{\"" + node + "\": \"Police\", \"" + attrs + "\": [\"attended\"]}]\n```"
++	cut := "```json\n[{\"" + node + "\": \"Police\", \"" + attrs + "\": [\"atten"
++	tmpl := &types.PromptTemplateStructured{Description: "d"}
++	model := &scriptedGraphChat{answers: []*types.ChatResponse{
++		{Content: cut, FinishReason: "length"},
++		{Content: "Sorry, I can't.", FinishReason: "stop"},
++		{Content: good, FinishReason: "stop"},
++	}}
++	e := NewExtractor(model, tmpl)
++	graph, err := e.Extract(context.Background(), "Police attended.")
++	if err != nil || len(graph.Node) != 1 {
++		t.Fatalf("Extract: %v, err %v; want 1 node", graph, err)
++	}
++	if len(model.prompts) != 3 || model.prompts[0] == model.prompts[1] || model.prompts[1] == model.prompts[2] {
++		t.Fatalf("asks = %d, or two asks alike", len(model.prompts))
++	}
++	if model.budgets[0] != 8192 || model.budgets[1] != 16384 || model.budgets[2] != 16384 {
++		t.Fatalf("answer room = %v, want [8192 16384 16384]", model.budgets)
++	}
++	if e.chatOpt.MaxTokens != 8192 {
++		t.Fatalf("the extractor's own options changed: %d", e.chatOpt.MaxTokens)
++	}
++
++	// Every ask unreadable: the task fails (and is retried) after narratraceGraphAsks asks.
++	bad := &scriptedGraphChat{answers: []*types.ChatResponse{{Content: cut, FinishReason: "stop"}}}
++	strict := NewExtractor(bad, tmpl)
++	if _, err := strict.Extract(context.Background(), "x"); err == nil {
++		t.Fatal("unreadable every time: want an error")
++	}
++	if len(bad.prompts) != narratraceGraphAsks {
++		t.Fatalf("asks = %d, want %d", len(bad.prompts), narratraceGraphAsks)
++	}
++}
+diff --git a/internal/application/service/extract.go b/internal/application/service/extract.go
+index 2697fd6..cda82d3 100644
+--- a/internal/application/service/extract.go
++++ b/internal/application/service/extract.go
+@@ -378,10 +378,14 @@ func (s *ChunkExtractService) Handle(ctx context.Context, t *asynq.Task) error {
+ 	for _, node := range graph.Node {
+ 		node.Chunks = []string{chunk.ID}
+ 	}
+-	if err = s.graphEngine.AddGraph(ctx,
+-		types.NameSpace{KnowledgeBase: chunk.KnowledgeBaseID, Knowledge: chunk.KnowledgeID},
+-		[]*types.GraphData{graph},
+-	); err != nil {
++	// NarraTrace (wiki_narratrace.go, section 6): a deadlock in the graph database is tried
++	// again here, a moment later, instead of failing the task.
++	if err = narratraceAddGraph(ctx, func() error {
++		return s.graphEngine.AddGraph(ctx,
++			types.NameSpace{KnowledgeBase: chunk.KnowledgeBaseID, Knowledge: chunk.KnowledgeID},
++			[]*types.GraphData{graph},
++		)
++	}); err != nil {
+ 		logger.Errorf(ctx, "failed to add graph: %v", err)
+ 		handleErr = err
+ 		return err
+diff --git a/internal/application/service/knowledge.go b/internal/application/service/knowledge.go
+index 7a33767..8246c2a 100644
+--- a/internal/application/service/knowledge.go
++++ b/internal/application/service/knowledge.go
+@@ -259,6 +259,12 @@ func finalizeSubtaskDetached(
+ 	retErr error,
+ 	superseded, final bool,
+ ) {
++	// NarraTrace (internal/types/narratrace_no_budget.go): a last attempt that failed only
++	// because the model or the graph database was away is handed to a new task
++	// (internal/router/narratrace_handover.go), which drains the slot when it really ends.
++	if retErr != nil && types.KeepsRetryBudget(retErr) {
++		final = false
++	}
+ 	willDrain := repo != nil && knowledgeID != "" && !superseded && (retErr == nil || final)
+ 	if !willDrain {
+ 		return
+diff --git a/internal/application/service/knowledge_housekeeping.go b/internal/application/service/knowledge_housekeeping.go
+index ef3e0f2..da426fb 100644
+--- a/internal/application/service/knowledge_housekeeping.go
++++ b/internal/application/service/knowledge_housekeeping.go
+@@ -90,7 +90,7 @@ const terminalSpanMessage = "row reached a terminal state without closing its tr
+ func NewHousekeepingService(
+ 	db *gorm.DB, cfg *config.Config, inspector interfaces.TaskInspector, task interfaces.TaskEnqueuer,
+ ) *HousekeepingService {
+-	return &HousekeepingService{
++	h := &HousekeepingService{
+ 		db:        db,
+ 		cfg:       cfg,
+ 		inspector: inspector,
+@@ -103,6 +103,8 @@ func NewHousekeepingService(
+ 			cron.SkipIfStillRunning(cron.DefaultLogger),
+ 		)),
+ 	}
++	narratraceHousekeeper.Store(h) // NarraTrace: for NarratraceRedoMissing
++	return h
+ }
+ 
+ // Start registers the sweep schedule and begins the background runner.
+@@ -202,6 +204,9 @@ func (h *HousekeepingService) runSweep(ctx context.Context) {
+ 	// that still has a queued/active task referencing it; only rows with
+ 	// nothing left in the queue are treated as genuinely orphaned.
+ 	stuck, queueSkipped, wikiHeld := h.filterOutQueued(ctx, stuck)
++	// NarraTrace (knowledge_housekeeping_narratrace.go): a "finalizing" review with nothing
++	// queued gets its unfinished tasks queued again, or is completed, instead of being failed.
++	stuck = h.narratraceRedrive(ctx, stuck)
+ 	// A Wiki op protects its row only for so long. Re-arming covers a lost
+ 	// trigger, but a consumer that fails before claiming anything never
+ 	// consumes the op, and the row would sit in "finalizing" forever.
+@@ -311,7 +316,7 @@ func (h *HousekeepingService) runSweep(ctx context.Context) {
+ // wikiHoldLimit bounds how long a durable Wiki ingest op keeps its row out of
+ // the stuck sweep. It is far above any healthy Wiki backlog wait; past it the
+ // op is treated as one its consumer will never take.
+-const wikiHoldLimit = 48 * time.Hour
++const wikiHoldLimit = narratraceWikiHoldLimit // NarraTrace: knowledge_housekeeping_narratrace.go
+ 
+ // splitExpiredWikiHolds separates Wiki-held rows whose last progress (row
+ // update or span heartbeat) predates cutoff.
+diff --git a/internal/application/service/knowledge_housekeeping_narratrace.go b/internal/application/service/knowledge_housekeeping_narratrace.go
+new file mode 100644
+index 0000000..d10fc84
+--- /dev/null
++++ b/internal/application/service/knowledge_housekeeping_narratrace.go
+@@ -0,0 +1,295 @@
++package service
++
++// NarraTrace change to WeKnora v0.9.0 (19 Dec 2026): a review that is only waiting on work
++// nobody holds any more is finished, not failed.
++//
++// Problem: a document stays "finalizing" until a counter of its follow-up tasks (summary,
++// one per knowledge-graph chunk, the wiki step) reaches zero. In the DHRC-100 build on 19 Dec
++// four reviews sat at 1 to 3 on that counter with the model idle, nothing in any queue and
++// their wiki pages written; after 2 h 10 min WeKnora's housekeeping failed them ("task stuck
++// in finalizing ... recovered by housekeeping"), the pipeline counted them as failed reviews,
++// and as each had already been run again three times the build failed. Why it matters:
++// failing the review throws away finished work (hundreds of model calls) over a counter, and
++// the only remedy the pipeline has is to run the whole review again, which can go wrong
++// somewhere new. Fix, for a "finalizing" document with nothing queued and no wiki step
++// waiting:
++//
++//   - its summary and knowledge-graph chunk tasks whose last recorded run did not finish are
++//     queued again, and the counter is set to their number, so the document finishes when
++//     they do;
++//   - if there is none, the counter was simply wrong: the document is marked completed. The
++//     pipeline's own check (f/dhr/O2/completeness.py) still decides whether anything is
++//     missing (no summary page, work WeKnora recorded as given up).
++//
++// Also: a document whose wiki step is still waiting is never failed for waiting too long.
++// WeKnora's limit was 48 hours without progress, after which it failed the document and
++// deleted its wiki step; our model has been away longer than that (9-12 Dec 2026).
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"strings"
++	"sync/atomic"
++	"time"
++
++	"github.com/Tencent/WeKnora/internal/logger"
++	modellimiter "github.com/Tencent/WeKnora/internal/models/limiter"
++	"github.com/Tencent/WeKnora/internal/types"
++)
++
++// narratraceWikiHoldLimit replaces WeKnora's 48 hours: in effect, no limit.
++const narratraceWikiHoldLimit = 100 * 365 * 24 * time.Hour
++
++// narratracePauseGrace is how long after a model's pause ends housekeeping still fails
++// nothing: longer than its own "no progress" threshold, so work that waited shows progress.
++const narratracePauseGrace = 3 * time.Hour
++
++const (
++	narratraceGraphSpanPrefix = "postprocess.graph.chunk["
++	narratraceSummarySpan     = "postprocess.summary"
++)
++
++// narratraceUnfinished is one follow-up task to queue again, read from its last span.
++type narratraceUnfinished struct {
++	name  string
++	input types.JSONMap
++}
++
++// narratraceUnfinishedSubtasks lists the summary and graph-chunk tasks of the document's
++// latest attempt whose last recorded run is not done (or deliberately skipped).
++func (h *HousekeepingService) narratraceUnfinishedSubtasks(
++	ctx context.Context, knowledgeID string,
++) (attempt int, unfinished []narratraceUnfinished, err error) {
++	type row struct {
++		ID      int64  `gorm:"column:id"`
++		Attempt int    `gorm:"column:attempt"`
++		Name    string `gorm:"column:name"`
++		Status  string `gorm:"column:status"`
++		Input   string `gorm:"column:input"`
++	}
++	var rows []row
++	if err = h.db.WithContext(ctx).Table("knowledge_processing_spans").
++		Select("id, attempt, name, status, input").
++		Where("knowledge_id = ? AND (name = ? OR name LIKE ?)",
++			knowledgeID, narratraceSummarySpan, narratraceGraphSpanPrefix+"%").
++		Order("attempt ASC, id ASC").
++		Find(&rows).Error; err != nil {
++		return 0, nil, err
++	}
++	if err = h.db.WithContext(ctx).Table("knowledge_processing_spans").
++		Select("COALESCE(MAX(attempt), 0)").Where("knowledge_id = ?", knowledgeID).
++		Scan(&attempt).Error; err != nil {
++		return 0, nil, err
++	}
++	last := map[string]row{}
++	var order []string
++	for _, r := range rows {
++		if r.Attempt != attempt {
++			continue
++		}
++		if _, seen := last[r.Name]; !seen {
++			order = append(order, r.Name)
++		}
++		last[r.Name] = r // rows are in id order: the latest run of each task wins
++	}
++	for _, name := range order {
++		r := last[name]
++		if r.Status == types.SpanStatusDone || r.Status == types.SpanStatusSkipped {
++			continue
++		}
++		input := types.JSONMap{}
++		if strings.TrimSpace(r.Input) != "" {
++			_ = json.Unmarshal([]byte(r.Input), &input)
++		}
++		unfinished = append(unfinished, narratraceUnfinished{name: name, input: input})
++	}
++	return attempt, unfinished, nil
++}
++
++func narratraceInt(v interface{}) int {
++	switch n := v.(type) {
++	case float64:
++		return int(n)
++	case int:
++		return n
++	case int64:
++		return int(n)
++	case json.Number:
++		i, _ := n.Int64()
++		return int(i)
++	}
++	return 0
++}
++
++// narratraceRequeue queues one unfinished task again. False when it can't be rebuilt.
++func (h *HousekeepingService) narratraceRequeue(
++	ctx context.Context, k types.Knowledge, attempt int, u narratraceUnfinished,
++) bool {
++	if u.name == narratraceSummarySpan {
++		language, _ := u.input["language"].(string)
++		task, err := narratraceSummaryTask(types.SummaryGenerationPayload{
++			TenantID:        k.TenantID,
++			KnowledgeBaseID: k.KnowledgeBaseID,
++			KnowledgeID:     k.ID,
++			Language:        language,
++			Attempt:         attempt,
++		}, 0)
++		if err != nil {
++			return false
++		}
++		if _, err := h.task.Enqueue(task); err != nil {
++			logger.Warnf(ctx, "[Housekeeping] re-queue summary for %s failed: %v", k.ID, err)
++			return false
++		}
++		return true
++	}
++	chunkID, _ := u.input["chunk_id"].(string)
++	modelID, _ := u.input["model_id"].(string)
++	if chunkID == "" || modelID == "" {
++		return false
++	}
++	queued, err := NewChunkExtractTask(ctx, h.task, k.TenantID, chunkID, modelID, k.ID, attempt,
++		narratraceInt(u.input["chunk_index"]))
++	if err != nil {
++		logger.Warnf(ctx, "[Housekeeping] re-queue %s for %s failed: %v", u.name, k.ID, err)
++	}
++	return err == nil && queued
++}
++
++// narratraceRedrive handles the "finalizing" rows among stuck (see the top of this file) and
++// returns the rest for WeKnora's own recovery.
++func (h *HousekeepingService) narratraceRedrive(ctx context.Context, stuck []types.Knowledge) []types.Knowledge {
++	// While a model is paused (limiter/narratrace_pause.go) nothing can make progress, so
++	// "no progress" proves nothing: fail and re-queue nothing until it has been back a while.
++	if modellimiter.NarratracePausedWithin(narratracePauseGrace) {
++		if len(stuck) > 0 {
++			logger.Infof(ctx, "[Housekeeping] a model is or was just paused: leaving %d quiet document(s) alone", len(stuck))
++		}
++		return nil
++	}
++	rest := stuck[:0:0]
++	for _, k := range stuck {
++		if k.ParseStatus != types.ParseStatusFinalizing {
++			rest = append(rest, k)
++			continue
++		}
++		attempt, unfinished, err := h.narratraceUnfinishedSubtasks(ctx, k.ID)
++		if err != nil {
++			logger.Warnf(ctx, "[Housekeeping] reading the tasks of stuck %s failed: %v (left for the next sweep)", k.ID, err)
++			continue
++		}
++		now := time.Now()
++		if h.task == nil && len(unfinished) > 0 {
++			rest = append(rest, k) // no queue to put them back in (Lite mode): WeKnora's own recovery
++			continue
++		}
++		if len(unfinished) > 0 {
++			// Set the counter first, so a task that finishes at once finds its slot.
++			res := h.db.WithContext(ctx).Model(&types.Knowledge{}).
++				Where("id = ? AND parse_status = ?", k.ID, types.ParseStatusFinalizing).
++				Updates(map[string]interface{}{"pending_subtasks_count": len(unfinished), "updated_at": now})
++			if res.Error != nil || res.RowsAffected == 0 {
++				continue // changed under us, or the write failed: the next sweep looks again
++			}
++			queued := 0
++			for _, u := range unfinished {
++				if h.narratraceRequeue(ctx, k, attempt, u) {
++					queued++
++				}
++			}
++			if queued > 0 {
++				if queued < len(unfinished) {
++					h.db.WithContext(ctx).Model(&types.Knowledge{}).
++						Where("id = ? AND parse_status = ?", k.ID, types.ParseStatusFinalizing).
++						Update("pending_subtasks_count", queued)
++				}
++				logger.Infof(ctx, "[Housekeeping] %s was waiting on %d task(s) nobody held; queued them again",
++					k.ID, queued)
++				continue
++			}
++			// None could be put back: WeKnora's own recovery fails the row, and the
++			// completeness check then runs the review again.
++			rest = append(rest, k)
++			continue
++		}
++		res := h.db.WithContext(ctx).Model(&types.Knowledge{}).
++			Where("id = ? AND parse_status = ?", k.ID, types.ParseStatusFinalizing).
++			Updates(map[string]interface{}{
++				"parse_status":           types.ParseStatusCompleted,
++				"pending_subtasks_count": 0,
++				"error_message":          "",
++				"processed_at":           now,
++				"updated_at":             now,
++			})
++		if res.Error != nil {
++			logger.Warnf(ctx, "[Housekeeping] completing stuck %s failed: %v", k.ID, res.Error)
++			continue
++		}
++		if res.RowsAffected > 0 {
++			logger.Infof(ctx, "[Housekeeping] %s was finalizing with nothing left to run; marked completed", k.ID)
++		}
++	}
++	return rest
++}
++
++// narratraceHousekeeper is the running housekeeping service, for NarratraceRedoMissing.
++var narratraceHousekeeper atomic.Pointer[HousekeepingService]
++
++// NarratraceRedoMissing queues again only the follow-up calls of a finished document that
++// did not finish: its summary and the knowledge graph of single chunks (19 Dec 2026).
++//
++// Problem: the only way to try a dropped call again was WeKnora's "reparse", which redoes the
++// whole document (its chunks, every graph call, its wiki pages: hundreds of calls) for the
++// sake of one. Rowan: "why can't I just repeat the calls that are malformed/missed?". Fix:
++// POST /knowledge/{id}/redo-missing (handler/narratrace_redo.go) puts the document back in
++// "finalizing" with exactly those calls counted, and queues them; it is completed again when
++// they finish. Everything already done is left alone. Returns how many calls were queued (0:
++// nothing is unfinished). Only for a document that is "completed" or "failed": one still
++// being worked on finishes its own calls.
++func NarratraceRedoMissing(ctx context.Context, k *types.Knowledge) (int, error) {
++	h := narratraceHousekeeper.Load()
++	if h == nil || h.task == nil {
++		return 0, errors.New("no task queue to put the calls back in")
++	}
++	if k.ParseStatus != types.ParseStatusCompleted && k.ParseStatus != types.ParseStatusFailed {
++		return 0, errors.New("the document is " + k.ParseStatus + ": only a finished one can have calls redone")
++	}
++	attempt, unfinished, err := h.narratraceUnfinishedSubtasks(ctx, k.ID)
++	if err != nil || len(unfinished) == 0 {
++		return 0, err
++	}
++	// Count them first, so a call that finishes at once finds its slot.
++	res := h.db.WithContext(ctx).Model(&types.Knowledge{}).
++		Where("id = ? AND parse_status = ?", k.ID, k.ParseStatus).
++		Updates(map[string]interface{}{
++			"parse_status":           types.ParseStatusFinalizing,
++			"pending_subtasks_count": len(unfinished),
++			"updated_at":             time.Now(),
++		})
++	if res.Error != nil {
++		return 0, res.Error
++	}
++	if res.RowsAffected == 0 {
++		return 0, errors.New("the document changed while its calls were being queued; try again")
++	}
++	queued := 0
++	for _, u := range unfinished {
++		if h.narratraceRequeue(ctx, *k, attempt, u) {
++			queued++
++		}
++	}
++	if queued < len(unfinished) {
++		back := map[string]interface{}{"pending_subtasks_count": queued}
++		if queued == 0 {
++			back["parse_status"] = k.ParseStatus
++		}
++		h.db.WithContext(ctx).Model(&types.Knowledge{}).
++			Where("id = ? AND parse_status = ?", k.ID, types.ParseStatusFinalizing).Updates(back)
++	}
++	if queued == 0 {
++		return 0, errors.New("none of the document's unfinished calls could be queued again")
++	}
++	logger.Infof(ctx, "redo-missing: queued %d unfinished call(s) of %s again", queued, k.ID)
++	return queued, nil
++}
+diff --git a/internal/application/service/knowledge_housekeeping_narratrace_test.go b/internal/application/service/knowledge_housekeeping_narratrace_test.go
+new file mode 100644
+index 0000000..c958697
+--- /dev/null
++++ b/internal/application/service/knowledge_housekeeping_narratrace_test.go
+@@ -0,0 +1,204 @@
++package service
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"testing"
++	"time"
++
++	"github.com/Tencent/WeKnora/internal/types"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++	"gorm.io/gorm"
++)
++
++func insertSubtaskSpan(t *testing.T, db *gorm.DB, kid string, attempt int, spanID, name, status, input string, at time.Time) {
++	t.Helper()
++	require.NoError(t, db.Exec(
++		`INSERT INTO knowledge_processing_spans
++		   (knowledge_id, attempt, span_id, parent_span_id, name, kind, status, input, started_at, updated_at)
++		 VALUES (?, ?, ?, 'post', ?, ?, ?, ?, ?, ?)`,
++		kid, attempt, spanID, name, types.SpanKindSubSpan, status, input, at, at,
++	).Error)
++}
++
++func readPendingSubtasks(t *testing.T, db *gorm.DB, id string) int {
++	t.Helper()
++	var n int
++	require.NoError(t, db.Raw(`SELECT pending_subtasks_count FROM knowledges WHERE id = ?`, id).Scan(&n).Error)
++	return n
++}
++
++// The DHRC-100 case of 19 Dec 2026: a review "finalizing" with its counter above zero and
++// nothing queued. Its unfinished graph chunks and summary are queued again, with the
++// counter set to their number, and the review is not failed.
++func TestNarratraceHousekeepingRequeuesUnfinishedSubtasks(t *testing.T) {
++	t.Setenv("NEO4J_ENABLE", "true")
++	db := setupHousekeepingDB(t)
++	queue := &wikiGuardTaskQueue{}
++	svc := newHousekeepingSvcForTest(db)
++	svc.task = queue
++	stale := time.Now().Add(-3 * time.Hour)
++	require.NoError(t, db.Exec(
++		`INSERT INTO knowledges (id, tenant_id, knowledge_base_id, parse_status, pending_subtasks_count, updated_at)
++		 VALUES ('k1', 7, 'kb1', ?, 3, ?)`, types.ParseStatusFinalizing, stale).Error)
++	chunk := func(id string, index int) string {
++		b, _ := json.Marshal(map[string]any{"chunk_id": id, "chunk_index": index, "model_id": "m1"})
++		return string(b)
++	}
++	// An older attempt's unfinished chunk is not this run's business.
++	insertSubtaskSpan(t, db, "k1", 1, "old", "postprocess.graph.chunk[9]", types.SpanStatusFailed, chunk("c9", 9), stale)
++	// Attempt 2: chunk 0 done; chunk 1 failed then done; chunk 2 failed and never ran again;
++	// chunk 3 still "running" (its worker's time ran out); the summary failed.
++	insertSubtaskSpan(t, db, "k1", 2, "a", "postprocess.graph.chunk[0]", types.SpanStatusDone, chunk("c0", 0), stale)
++	insertSubtaskSpan(t, db, "k1", 2, "b", "postprocess.graph.chunk[1]", types.SpanStatusFailed, chunk("c1", 1), stale)
++	insertSubtaskSpan(t, db, "k1", 2, "c", "postprocess.graph.chunk[1]", types.SpanStatusDone, chunk("c1", 1), stale)
++	insertSubtaskSpan(t, db, "k1", 2, "d", "postprocess.graph.chunk[2]", types.SpanStatusFailed, chunk("c2", 2), stale)
++	insertSubtaskSpan(t, db, "k1", 2, "e", "postprocess.graph.chunk[3]", types.SpanStatusRunning, chunk("c3", 3), stale)
++	insertSubtaskSpan(t, db, "k1", 2, "f", "postprocess.summary", types.SpanStatusFailed, `{"language":"en-US"}`, stale)
++
++	svc.runSweep(context.Background())
++
++	status, _ := readKnowledgeStatus(t, db, "k1")
++	assert.Equal(t, types.ParseStatusFinalizing, status)
++	assert.Equal(t, 3, readPendingSubtasks(t, db, "k1"))
++	require.Len(t, queue.tasks, 3)
++	chunks := map[string]int{}
++	summaries := 0
++	for _, task := range queue.tasks {
++		switch task.Type() {
++		case types.TypeChunkExtract:
++			var p types.ExtractChunkPayload
++			require.NoError(t, json.Unmarshal(task.Payload(), &p))
++			assert.Equal(t, "k1", p.KnowledgeID)
++			assert.Equal(t, 2, p.Attempt)
++			assert.Equal(t, "m1", p.ModelID)
++			assert.Equal(t, uint64(7), p.TenantID)
++			chunks[p.ChunkID] = p.ChunkIndex
++		case types.TypeSummaryGeneration:
++			var p types.SummaryGenerationPayload
++			require.NoError(t, json.Unmarshal(task.Payload(), &p))
++			assert.Equal(t, "kb1", p.KnowledgeBaseID)
++			assert.Equal(t, 2, p.Attempt)
++			assert.Equal(t, "en-US", p.Language)
++			summaries++
++		}
++	}
++	assert.Equal(t, map[string]int{"c2": 2, "c3": 3}, chunks)
++	assert.Equal(t, 1, summaries)
++}
++
++// With every recorded task finished, the counter was wrong: the review is completed.
++func TestNarratraceHousekeepingCompletesWhenNothingIsUnfinished(t *testing.T) {
++	db := setupHousekeepingDB(t)
++	queue := &wikiGuardTaskQueue{}
++	svc := newHousekeepingSvcForTest(db)
++	svc.task = queue
++	stale := time.Now().Add(-3 * time.Hour)
++	require.NoError(t, db.Exec(
++		`INSERT INTO knowledges (id, tenant_id, knowledge_base_id, parse_status, pending_subtasks_count, updated_at)
++		 VALUES ('k1', 7, 'kb1', ?, 2, ?)`, types.ParseStatusFinalizing, stale).Error)
++	insertSubtaskSpan(t, db, "k1", 1, "a", "postprocess.graph.chunk[0]", types.SpanStatusDone, `{"chunk_id":"c0","model_id":"m1"}`, stale)
++	insertSubtaskSpan(t, db, "k1", 1, "b", "postprocess.summary", types.SpanStatusDone, `{}`, stale)
++
++	svc.runSweep(context.Background())
++
++	status, msg := readKnowledgeStatus(t, db, "k1")
++	assert.Equal(t, types.ParseStatusCompleted, status)
++	assert.Empty(t, msg)
++	assert.Zero(t, readPendingSubtasks(t, db, "k1"))
++	assert.Empty(t, queue.tasks)
++}
++
++// A review whose wiki step is still waiting is left alone however long it has waited.
++func TestNarratraceHousekeepingNeverFailsAWaitingWikiStep(t *testing.T) {
++	db := setupHousekeepingDB(t)
++	svc := newHousekeepingSvcForTest(db)
++	svc.task = &wikiGuardTaskQueue{}
++	long := time.Now().Add(-90 * 24 * time.Hour) // WeKnora's limit was 48 hours
++	require.NoError(t, db.Exec(
++		`INSERT INTO knowledges (id, tenant_id, knowledge_base_id, parse_status, pending_subtasks_count, updated_at)
++		 VALUES ('k1', 7, 'kb1', ?, 1, ?)`, types.ParseStatusFinalizing, long).Error)
++	insertWikiPendingOp(t, db, "kb1", "k1")
++
++	svc.runSweep(context.Background())
++
++	status, _ := readKnowledgeStatus(t, db, "k1")
++	assert.Equal(t, types.ParseStatusFinalizing, status)
++	assert.Equal(t, int64(1), countWikiOps(t, db, "k1"))
++}
++
++func TestNarratraceAddGraphRetriesDeadlocks(t *testing.T) {
++	deadlock := errors.New("Neo4jError: Neo.TransientError.Transaction.DeadlockDetected")
++	calls := 0
++	err := narratraceAddGraph(context.Background(), func() error {
++		calls++
++		if calls < 3 {
++			return deadlock
++		}
++		return nil
++	})
++	require.NoError(t, err)
++	assert.Equal(t, 3, calls)
++
++	calls = 0
++	other := errors.New("Neo4jError: Neo.ClientError.Statement.SyntaxError")
++	err = narratraceAddGraph(context.Background(), func() error { calls++; return other })
++	assert.ErrorIs(t, err, other)
++	assert.Equal(t, 1, calls, "a real error is not tried again")
++}
++
++// Rowan, 19 Dec 2026: "why can't I just repeat the calls that are malformed/missed?" A
++// finished review has only its unfinished calls queued again, and waits for exactly those.
++func TestNarratraceRedoMissingQueuesOnlyUnfinishedCalls(t *testing.T) {
++	t.Setenv("NEO4J_ENABLE", "true")
++	db := setupHousekeepingDB(t)
++	queue := &wikiGuardTaskQueue{}
++	svc := newHousekeepingSvcForTest(db)
++	svc.task = queue
++	narratraceHousekeeper.Store(svc)
++	at := time.Now().Add(-time.Hour)
++	chunk := func(id string, index int) string {
++		b, _ := json.Marshal(map[string]any{"chunk_id": id, "chunk_index": index, "model_id": "m1"})
++		return string(b)
++	}
++	for _, id := range []string{"done", "gap", "busy"} {
++		status := types.ParseStatusCompleted
++		if id == "busy" {
++			status = types.ParseStatusProcessing
++		}
++		require.NoError(t, db.Exec(
++			`INSERT INTO knowledges (id, tenant_id, knowledge_base_id, parse_status, updated_at)
++			 VALUES (?, 7, 'kb1', ?, ?)`, id, status, at).Error)
++		insertSubtaskSpan(t, db, id, 1, id+"a", "postprocess.graph.chunk[0]", types.SpanStatusDone, chunk("c0", 0), at)
++		insertSubtaskSpan(t, db, id, 1, id+"s", "postprocess.summary", types.SpanStatusDone, `{}`, at)
++	}
++	insertSubtaskSpan(t, db, "gap", 1, "gapb", "postprocess.graph.chunk[1]", types.SpanStatusFailed, chunk("c1", 1), at)
++	insertSubtaskSpan(t, db, "gap", 1, "gapc", "postprocess.graph.chunk[2]", types.SpanStatusSkipped, chunk("c2", 2), at)
++	ctx := context.Background()
++
++	// Nothing unfinished: nothing queued, the review untouched.
++	queued, err := NarratraceRedoMissing(ctx, &types.Knowledge{ID: "done", TenantID: 7, ParseStatus: types.ParseStatusCompleted})
++	require.NoError(t, err)
++	assert.Equal(t, 0, queued)
++	status, _ := readKnowledgeStatus(t, db, "done")
++	assert.Equal(t, types.ParseStatusCompleted, status)
++
++	// One failed chunk: only it is queued, and the review waits for it alone.
++	queued, err = NarratraceRedoMissing(ctx, &types.Knowledge{ID: "gap", TenantID: 7, ParseStatus: types.ParseStatusCompleted})
++	require.NoError(t, err)
++	assert.Equal(t, 1, queued)
++	require.Len(t, queue.tasks, 1)
++	var p types.ExtractChunkPayload
++	require.NoError(t, json.Unmarshal(queue.tasks[0].Payload(), &p))
++	assert.Equal(t, "c1", p.ChunkID)
++	status, _ = readKnowledgeStatus(t, db, "gap")
++	assert.Equal(t, types.ParseStatusFinalizing, status)
++	assert.Equal(t, 1, readPendingSubtasks(t, db, "gap"))
++
++	// A review still being worked on is refused.
++	_, err = NarratraceRedoMissing(ctx, &types.Knowledge{ID: "busy", TenantID: 7, ParseStatus: types.ParseStatusProcessing})
++	require.Error(t, err)
++	require.Len(t, queue.tasks, 1)
++}
+diff --git a/internal/application/service/knowledge_housekeeping_stranded_test.go b/internal/application/service/knowledge_housekeeping_stranded_test.go
+index b3ca14e..e08f6d4 100644
+--- a/internal/application/service/knowledge_housekeeping_stranded_test.go
++++ b/internal/application/service/knowledge_housekeeping_stranded_test.go
+@@ -41,9 +41,11 @@ func TestHousekeepingRecoverStalledFailsUnfinishedSummary(t *testing.T) {
+ 	db := setupHousekeepingDB(t)
+ 	svc := newHousekeepingSvcForTest(db)
+ 	stale := time.Now().Add(-3 * time.Hour)
+-	insertKnowledgeWithSummary(t, db, "k-pending", types.ParseStatusFinalizing, types.SummaryStatusPending, stale)
+-	insertKnowledgeWithSummary(t, db, "k-running", types.ParseStatusFinalizing, types.SummaryStatusProcessing, stale)
+-	insertKnowledgeWithSummary(t, db, "k-done", types.ParseStatusFinalizing, types.SummaryStatusCompleted, stale)
++	// NarraTrace: "processing" rows, as "finalizing" ones are no longer failed
++	// (knowledge_housekeeping_narratrace.go).
++	insertKnowledgeWithSummary(t, db, "k-pending", types.ParseStatusProcessing, types.SummaryStatusPending, stale)
++	insertKnowledgeWithSummary(t, db, "k-running", types.ParseStatusProcessing, types.SummaryStatusProcessing, stale)
++	insertKnowledgeWithSummary(t, db, "k-done", types.ParseStatusProcessing, types.SummaryStatusCompleted, stale)
+ 
+ 	svc.runSweep(context.Background())
+ 
+diff --git a/internal/application/service/knowledge_housekeeping_test.go b/internal/application/service/knowledge_housekeeping_test.go
+index b1517dd..f2d8798 100644
+--- a/internal/application/service/knowledge_housekeeping_test.go
++++ b/internal/application/service/knowledge_housekeeping_test.go
+@@ -92,6 +92,7 @@ func setupHousekeepingDB(t *testing.T) *gorm.DB {
+ 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+ 	require.NoError(t, err)
+ 	require.NoError(t, db.Exec(knowledgeTestDDL).Error)
++	require.NoError(t, db.Exec("ALTER TABLE knowledges ADD COLUMN processed_at DATETIME").Error)
+ 	require.NoError(t, db.Exec(housekeepingSpansDDL).Error)
+ 	require.NoError(t, db.Exec(housekeepingPendingOpsDDL).Error)
+ 	return db
+@@ -371,7 +372,9 @@ func TestHousekeeping_StillRecoversWhenNoDurableOp(t *testing.T) {
+ 	require.NoError(t, db.Raw(
+ 		`SELECT parse_status FROM knowledges WHERE id = ?`, "kid-orphan",
+ 	).Row().Scan(&status))
+-	assert.Equal(t, types.ParseStatusFailed, status,
++	// NarraTrace (knowledge_housekeeping_narratrace.go): recovered by completing it, since
++	// none of its follow-up tasks is recorded as unfinished. WeKnora failed it.
++	assert.Equal(t, types.ParseStatusCompleted, status,
+ 		"row with no durable op and nothing queued must still be recovered")
+ }
+ 
 diff --git a/internal/application/service/knowledge_process.go b/internal/application/service/knowledge_process.go
 index b675cdf..1defd0d 100644
 --- a/internal/application/service/knowledge_process.go
@@ -98,7 +1042,7 @@ index b675cdf..1defd0d 100644
  	for _, needle := range []string{"rate limit", "ratelimit", "429", "too many requests", "quota"} {
  		if strings.Contains(msg, needle) {
 diff --git a/internal/application/service/wiki_ingest.go b/internal/application/service/wiki_ingest.go
-index 9445a62..633c8c2 100644
+index 9445a62..a6fa15b 100644
 --- a/internal/application/service/wiki_ingest.go
 +++ b/internal/application/service/wiki_ingest.go
 @@ -38,8 +38,8 @@ import (
@@ -112,6 +1056,24 @@ index 9445a62..633c8c2 100644
  
  	// --- Phase 3: concurrent per-KB batches (standard/Redis mode) ---------
  	//
+@@ -55,7 +55,7 @@ const (
+ 	// never stolen mid-flight — only genuinely crashed/abandoned claims are
+ 	// recovered. This preserves the pre-claim crash behaviour where a dead
+ 	// batch's undeleted rows were simply re-peeked by the next trigger.
+-	wikiClaimStaleAfter = 90 * time.Minute
++	wikiClaimStaleAfter = narratraceWikiBatchTimeout + 30*time.Minute // NarraTrace: wiki_narratrace.go, section 5
+ 
+ 	// wikiSlugLockPrefix guards read-modify-write on a single shared wiki
+ 	// page (entity/concept/summary/index) so two concurrent batches for the
+@@ -69,7 +69,7 @@ const (
+ 	// different keys. A short-lived identity claim makes both batches use
+ 	// the same slug before summaries and page updates are materialized.
+ 	wikiIdentityClaimPrefix = "wiki:identity:"
+-	wikiIdentityClaimTTL    = 2 * time.Hour
++	wikiIdentityClaimTTL    = 2 * narratraceWikiBatchTimeout // NarraTrace: wiki_narratrace.go, section 5
+ 	// wikiIdentityClaimScript atomically GET-or-SET (or overwrite when
+ 	// ARGV[3] is "1"). A valid existing slug wins and has its TTL refreshed.
+ 	// Missing or corrupt values are replaced so callers cannot diverge on a
 @@ -367,6 +367,10 @@ type WikiPendingOp struct {
  	// dbID is set by peekPendingList from task_pending_ops.id. Zero in
  	// constructions made outside the queue (e.g. legacy tests).
@@ -123,6 +1085,42 @@ index 9445a62..633c8c2 100644
  }
  
  // wikiIngestService handles the LLM-powered wiki generation pipeline.
+@@ -633,7 +637,7 @@ func enqueueWikiIngestTrigger(
+ 	t := asynq.NewTask(types.TypeWikiIngest, triggerBytes,
+ 		asynq.Queue(types.QueueWiki),
+ 		asynq.MaxRetry(wikiIngestMaxRetry),
+-		asynq.Timeout(60*time.Minute),
++		asynq.Timeout(narratraceWikiBatchTimeout),
+ 		asynq.ProcessIn(wikiIngestDelay),
+ 	)
+ 	if _, err := task.Enqueue(t); err != nil {
+@@ -704,7 +708,7 @@ func enqueueWikiRetract(
+ 	t := asynq.NewTask(types.TypeWikiIngest, triggerBytes,
+ 		asynq.Queue(types.QueueWiki),
+ 		asynq.MaxRetry(wikiIngestMaxRetry),
+-		asynq.Timeout(60*time.Minute),
++		asynq.Timeout(narratraceWikiBatchTimeout),
+ 		asynq.ProcessIn(5*time.Second), // Retract can trigger the batch quickly
+ 	)
+ 	if _, err := task.Enqueue(t); err != nil {
+@@ -1152,7 +1156,7 @@ func (s *wikiIngestService) scheduleCappedRetry(ctx context.Context, payload Wik
+ 	t := asynq.NewTask(types.TypeWikiIngest, b,
+ 		asynq.Queue(types.QueueWiki),
+ 		asynq.MaxRetry(wikiIngestMaxRetry),
+-		asynq.Timeout(60*time.Minute),
++		asynq.Timeout(narratraceWikiBatchTimeout),
+ 		asynq.ProcessIn(wikiInflightBackoff),
+ 		asynq.TaskID("wiki-ingest-capped-"+payload.KnowledgeBaseID),
+ 	)
+@@ -1194,7 +1198,7 @@ func (s *wikiIngestService) scheduleStaleClaimRecheck(ctx context.Context, paylo
+ 	t := asynq.NewTask(types.TypeWikiIngest, b,
+ 		asynq.Queue(types.QueueWiki),
+ 		asynq.MaxRetry(wikiIngestMaxRetry),
+-		asynq.Timeout(60*time.Minute),
++		asynq.Timeout(narratraceWikiBatchTimeout),
+ 		asynq.ProcessIn(wikiClaimStaleAfter+wikiFollowUpDelay),
+ 		asynq.TaskID("wiki-ingest-recheck-"+payload.KnowledgeBaseID),
+ 	)
 @@ -1335,6 +1339,13 @@ func (s *wikiIngestService) requeueFailedOps(ctx context.Context, payload WikiIn
  			// retry against.
  			continue
@@ -137,10 +1135,27 @@ index 9445a62..633c8c2 100644
  		count, err := s.pendingRepo.IncrFailCount(ctx, op.dbID)
  		if err != nil {
  			logger.Warnf(ctx, "wiki ingest: failed to increment fail count for %s (id=%d): %v", op.KnowledgeID, op.dbID, err)
+@@ -1378,6 +1389,7 @@ func (s *wikiIngestService) requeueFailedOps(ctx context.Context, payload WikiIn
+ 				Payload:   payloadBytes,
+ 				LastError: fmt.Sprintf("exceeded wikiMaxFailRetries=%d (in-batch retries)", wikiMaxFailRetries),
+ 				FailCount: count,
++				FailedAt:  time.Now(), // NarraTrace (16 Dec 2026): was left unset (year 1)
+ 			}); dlErr != nil {
+ 				logger.Warnf(ctx, "wiki ingest: failed to archive op %s to dead letters: %v", op.KnowledgeID, dlErr)
+ 				settleErrs = append(settleErrs, fmt.Errorf("archive dead letter id=%d: %w", op.dbID, dlErr))
 diff --git a/internal/application/service/wiki_ingest_batch.go b/internal/application/service/wiki_ingest_batch.go
-index edf2008..b249bc9 100644
+index edf2008..4c13e3e 100644
 --- a/internal/application/service/wiki_ingest_batch.go
 +++ b/internal/application/service/wiki_ingest_batch.go
+@@ -110,7 +110,7 @@ func (s *wikiIngestService) scheduleFollowUp(
+ 		opts := []asynq.Option{
+ 			asynq.Queue(types.QueueWiki),
+ 			asynq.MaxRetry(wikiIngestMaxRetry),
+-			asynq.Timeout(60 * time.Minute),
++			asynq.Timeout(narratraceWikiBatchTimeout),
+ 			asynq.ProcessIn(delay),
+ 		}
+ 		if len(taskIDs) > 0 {
 @@ -628,6 +628,7 @@ func (s *wikiIngestService) ProcessWikiIngest(ctx context.Context, t *asynq.Task
  			if err != nil {
  				mapMu.Lock()
@@ -219,10 +1234,10 @@ index 0eb678f..ccc5663 100644
  	// this similarity are always included regardless of the top-K cap.
 diff --git a/internal/application/service/wiki_narratrace.go b/internal/application/service/wiki_narratrace.go
 new file mode 100644
-index 0000000..15e469e
+index 0000000..280366b
 --- /dev/null
 +++ b/internal/application/service/wiki_narratrace.go
-@@ -0,0 +1,250 @@
+@@ -0,0 +1,297 @@
 +package service
 +
 +// NarraTrace changes to WeKnora v0.9.0 (1 and 4 Dec 2026). Kept in this one file where
@@ -238,6 +1253,7 @@ index 0000000..15e469e
 +	"context"
 +	"encoding/json"
 +	"fmt"
++	"math/rand"
 +	"os"
 +	"strconv"
 +	"strings"
@@ -473,12 +1489,58 @@ index 0000000..15e469e
 +		payload.KnowledgeID)
 +	return true
 +}
++
++// ── 5. A wiki batch has hours, not one hour (19 Dec 2026) ─────────────────
++//
++// Problem: a wiki batch (up to 5 reviews) had 60 minutes. With one model shared with the
++// knowledge graph, writing a review's 50 or so pages often took longer, so the batch was
++// stopped part-way and started again from the top: in the DHRC-100 build each of the reviews
++// run again on 18 Dec had its extraction redone 5 to 7 times in 6 hours, and each stop used
++// one of the review's 5 tries (175 wiki steps given up in that build). Why it matters: the
++// repeated work kept the model busy, which made the next batch run out of time too. Rowan
++// (16 Dec): "abolish these time based limits ... or set them to an absurdly high number".
++// Fix: a batch may run 12 hours. A row claimed by a batch may only be taken by another once
++// that time has passed (wikiClaimStaleAfter), and the name-to-page reservations of running
++// batches last as long (wikiIdentityClaimTTL), so both follow this limit. A batch that ends
++// normally or by error still releases its rows at once; only a batch whose process died
++// leaves them for that long.
++const narratraceWikiBatchTimeout = 12 * time.Hour
++
++// ── 6. A graph-database deadlock is tried again on the spot (19 Dec 2026) ──
++//
++// Problem: chunks of one review are written to the graph database at the same time and
++// often touch the same entity ("Police"), so Neo4j refuses one of two writers with
++// "Neo.TransientError.Transaction.DeadlockDetected": 18 times for one review on 18 Dec. Each
++// refusal failed the whole task and used one of its 4 tries (2 chunks were given up that way
++// on 17 Dec). Why it matters: see internal/types/narratrace_no_budget.go. Fix: the write is
++// tried again here a few times, a moment apart; if it is still refused the task is retried
++// later without counting (narratrace_task.go).
++const narratraceAddGraphTries = 5
++
++func narratraceAddGraph(ctx context.Context, write func() error) error {
++	var err error
++	for try := 1; try <= narratraceAddGraphTries; try++ {
++		if err = write(); err == nil || !types.IsTransientGraphStoreError(err) {
++			return err
++		}
++		if try == narratraceAddGraphTries {
++			break
++		}
++		wait := time.Duration(try)*300*time.Millisecond + time.Duration(rand.Int63n(int64(700*time.Millisecond)))
++		select {
++		case <-ctx.Done():
++			return err
++		case <-time.After(wait):
++		}
++	}
++	return err
++}
 diff --git a/internal/application/service/wiki_narratrace_test.go b/internal/application/service/wiki_narratrace_test.go
 new file mode 100644
-index 0000000..5ebb3a3
+index 0000000..8cecef8
 --- /dev/null
 +++ b/internal/application/service/wiki_narratrace_test.go
-@@ -0,0 +1,177 @@
+@@ -0,0 +1,179 @@
 +package service
 +
 +import (
@@ -580,7 +1642,9 @@ index 0000000..5ebb3a3
 +	httpErr := fmt.Errorf("API request failed with status 503: %s", body)
 +	wrapped := fmt.Errorf("create chat completion: %w", httpErr)
 +	flattened := fmt.Errorf("graph extraction stopped: %v", wrapped)
-+	for _, err := range []error{httpErr, wrapped, flattened, fmt.Errorf("x: %w", types.ErrModelUnavailable)} {
++	// 16 Dec 2026: running out of time waiting for the model counts too (types.isWaitedOut).
++	timedOut := fmt.Errorf("combined extraction failed: %w", context.DeadlineExceeded)
++	for _, err := range []error{httpErr, wrapped, flattened, fmt.Errorf("x: %w", types.ErrModelUnavailable), timedOut} {
 +		if !types.IsModelUnavailable(err) {
 +			t.Errorf("not recognised: %v", err)
 +		}
@@ -589,7 +1653,7 @@ index 0000000..5ebb3a3
 +		}
 +	}
 +	for _, err := range []error{nil, errors.New("API request failed with status 400: prompt too long"),
-+		context.DeadlineExceeded} {
++		context.Canceled} {
 +		if types.IsModelUnavailable(err) {
 +			t.Errorf("wrongly recognised: %v", err)
 +		}
@@ -656,12 +1720,593 @@ index 0000000..5ebb3a3
 +		t.Error("claimed a hand-over the queue refused")
 +	}
 +}
+diff --git a/internal/handler/narratrace_redo.go b/internal/handler/narratrace_redo.go
+new file mode 100644
+index 0000000..dfac737
+--- /dev/null
++++ b/internal/handler/narratrace_redo.go
+@@ -0,0 +1,40 @@
++package handler
++
++// NarraTrace change to WeKnora v0.9.0 (19 Dec 2026): POST /knowledge/{id}/redo-missing queues
++// again only the calls of a document that did not finish (service.NarratraceRedoMissing).
++
++import (
++	"net/http"
++
++	"github.com/Tencent/WeKnora/internal/application/service"
++	"github.com/Tencent/WeKnora/internal/errors"
++	"github.com/Tencent/WeKnora/internal/types"
++	secutils "github.com/Tencent/WeKnora/internal/utils"
++	"github.com/gin-gonic/gin"
++)
++
++// NarratraceRedoMissing answers {"success": true, "data": {"queued": n}}; n is 0 when the
++// document has no unfinished call.
++func (h *KnowledgeHandler) NarratraceRedoMissing(c *gin.Context) {
++	id := secutils.SanitizeForLog(c.Param("id"))
++	if id == "" {
++		c.Error(errors.NewBadRequestError("Knowledge ID cannot be empty"))
++		return
++	}
++	_, effCtx, err := h.resolveKnowledgeAndValidateKBAccess(c, id, types.OrgRoleEditor)
++	if err != nil {
++		c.Error(err)
++		return
++	}
++	knowledge, err := h.kgService.GetKnowledgeByID(effCtx, id)
++	if err != nil {
++		c.Error(errors.NewBadRequestError(err.Error()))
++		return
++	}
++	queued, err := service.NarratraceRedoMissing(effCtx, knowledge)
++	if err != nil {
++		c.Error(errors.NewBadRequestError(err.Error()))
++		return
++	}
++	c.JSON(http.StatusOK, gin.H{"success": true, "data": gin.H{"queued": queued}})
++}
+diff --git a/internal/models/chat/concurrency_wrapper.go b/internal/models/chat/concurrency_wrapper.go
+index 6a33bd1..c0814f7 100644
+--- a/internal/models/chat/concurrency_wrapper.go
++++ b/internal/models/chat/concurrency_wrapper.go
+@@ -35,14 +35,28 @@ func (w *concurrencyChat) GetModelName() string { return w.inner.GetModelName()
+ func (w *concurrencyChat) GetModelID() string   { return w.inner.GetModelID() }
+ 
+ func (w *concurrencyChat) Chat(ctx context.Context, messages []Message, opts *ChatOptions) (*types.ChatResponse, error) {
++	// NarraTrace (limiter/narratrace_pause.go): wait here while the model is down.
++	probe, err := limiter.NarratraceEnter(ctx, w.inner.GetModelID())
++	if err != nil {
++		return nil, err
++	}
+ 	release := limiter.GateNamedN(ctx, w.inner.GetModelID(), w.inner.GetModelName(), w.limit)
+ 	defer release()
+-	return w.inner.Chat(ctx, messages, opts)
++	resp, err := w.inner.Chat(ctx, messages, opts)
++	limiter.NarratraceLeave(ctx, w.inner.GetModelID(), probe, err)
++	return resp, err
+ }
+ 
+ func (w *concurrencyChat) ChatStream(ctx context.Context, messages []Message, opts *ChatOptions) (<-chan types.StreamResponse, error) {
++	// NarraTrace (limiter/narratrace_pause.go): as in Chat; a stream that opens counts as
++	// an answer.
++	probe, err := limiter.NarratraceEnter(ctx, w.inner.GetModelID())
++	if err != nil {
++		return nil, err
++	}
+ 	release := limiter.GateNamedN(ctx, w.inner.GetModelID(), w.inner.GetModelName(), w.limit)
+ 	ch, err := w.inner.ChatStream(ctx, messages, opts)
++	limiter.NarratraceLeave(ctx, w.inner.GetModelID(), probe, err)
+ 	if err != nil || ch == nil {
+ 		release()
+ 		return ch, err
+diff --git a/internal/models/limiter/narratrace_pause.go b/internal/models/limiter/narratrace_pause.go
+new file mode 100644
+index 0000000..ef4f6f1
+--- /dev/null
++++ b/internal/models/limiter/narratrace_pause.go
+@@ -0,0 +1,153 @@
++package limiter
++
++// NarraTrace change to WeKnora v0.9.0 (19 Dec 2026): background work pauses while its model
++// is down.
++//
++// Problem: our model runs on a university GPU cluster and can be away for days (9-12 Dec
++// 2026). WeKnora had no idea: every one of its ~190 workers kept sending its call to the
++// gateway, got "model unavailable" 90 seconds later, went back in the queue and came round
++// again a minute after that, for days (354,000 failed calls in the 9-12 Dec build). Nothing
++// was given up, since such a failure no longer uses a retry, but every lap restarted its
++// task from the top, filled the logs and the gateway's records, and gave each time-based
++// rule in WeKnora another chance to misfire. Rowan: "there needs to be something in weknora
++// like a pause function that stops the application from running anything while the LLM is
++// down". Fix: the first "model unavailable" answer for a model pauses it. While paused,
++// every background call to that model waits here, inside WeKnora, without being sent; one
++// call at a time is let through as a probe, which also keeps the gateway asking the cluster
++// for a GPU. The first probe the model answers ends the pause and lets every waiting call
++// go. A call still waiting when its task's time limit ends goes back in the queue with its
++// retries untouched (it reports "model unavailable"), and waits again when its turn comes.
++// Housekeeping fails nothing while a model is paused, nor for a while after
++// (service/knowledge_housekeeping_narratrace.go). Chat from a person is never paused.
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"sync"
++	"time"
++
++	"github.com/Tencent/WeKnora/internal/logger"
++	"github.com/Tencent/WeKnora/internal/types"
++)
++
++// narratraceProbeGap is the wait between one probe failing and the next being let through.
++// The gateway itself holds a call 90 seconds before saying "unavailable".
++var narratraceProbeGap = 30 * time.Second
++
++type narratraceModelPause struct {
++	since   time.Time
++	probing bool
++	wake    chan struct{} // closed whenever a waiter should look again
++}
++
++var (
++	narratracePauseMu    sync.Mutex
++	narratracePaused     = map[string]*narratraceModelPause{}
++	narratraceLastResume time.Time
++)
++
++// NarratraceEnter is called before a background call to the model. It returns at once when
++// the model is not paused. When it is, it returns probe=true for the one call let through,
++// and holds every other until the pause ends or ctx does (then err says the model is
++// unavailable, so the task is queued again without using a retry).
++func NarratraceEnter(ctx context.Context, modelID string) (probe bool, err error) {
++	if modelID == "" || !types.IsBackgroundTask(ctx) {
++		return false, nil
++	}
++	for {
++		narratracePauseMu.Lock()
++		p := narratracePaused[modelID]
++		if p == nil {
++			narratracePauseMu.Unlock()
++			return false, nil
++		}
++		if !p.probing {
++			p.probing = true
++			narratracePauseMu.Unlock()
++			return true, nil
++		}
++		wake := p.wake
++		narratracePauseMu.Unlock()
++		select {
++		case <-wake:
++		case <-ctx.Done():
++			return false, fmt.Errorf("paused: the model has been unavailable since %s (%w): %v",
++				p.since.UTC().Format(time.RFC3339), types.ErrModelUnavailable, ctx.Err())
++		}
++	}
++}
++
++// NarratraceLeave is called with the outcome of a call NarratraceEnter let through.
++func NarratraceLeave(ctx context.Context, modelID string, probe bool, err error) {
++	if modelID == "" || !types.IsBackgroundTask(ctx) {
++		return
++	}
++	down := types.IsModelDown(err)
++	// The caller's own time running out or being cancelled says nothing about the model.
++	unknown := err != nil && !down &&
++		(errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || ctx.Err() != nil)
++	narratracePauseMu.Lock()
++	defer narratracePauseMu.Unlock()
++	p := narratracePaused[modelID]
++	switch {
++	case down:
++		if p == nil {
++			narratracePaused[modelID] = &narratraceModelPause{since: time.Now(), wake: make(chan struct{})}
++			logger.Warnf(ctx, "[ModelPause] model %s is unavailable (%v): its background calls wait until it answers again",
++				modelID, err)
++			return
++		}
++		if probe {
++			time.AfterFunc(narratraceProbeGap, func() { narratraceNextProbe(modelID, p) })
++		}
++	case unknown:
++		if p != nil && probe {
++			narratraceNextProbeLocked(p)
++		}
++	default: // an answer, or an error only a working model gives
++		if p != nil {
++			delete(narratracePaused, modelID)
++			narratraceLastResume = time.Now()
++			close(p.wake)
++			logger.Infof(ctx, "[ModelPause] model %s answered again after %s: its waiting calls go on",
++				modelID, time.Since(p.since).Round(time.Second))
++		}
++	}
++}
++
++func narratraceNextProbe(modelID string, p *narratraceModelPause) {
++	narratracePauseMu.Lock()
++	defer narratracePauseMu.Unlock()
++	if narratracePaused[modelID] == p {
++		narratraceNextProbeLocked(p)
++	}
++}
++
++// narratraceNextProbeLocked frees the probe's place and has the waiters look again: the
++// first becomes the next probe.
++func narratraceNextProbeLocked(p *narratraceModelPause) {
++	p.probing = false
++	close(p.wake)
++	p.wake = make(chan struct{})
++}
++
++// NarratracePausedWithin reports whether any model is paused now or stopped being paused
++// less than d ago.
++func NarratracePausedWithin(d time.Duration) bool {
++	narratracePauseMu.Lock()
++	defer narratracePauseMu.Unlock()
++	return len(narratracePaused) > 0 ||
++		(!narratraceLastResume.IsZero() && time.Since(narratraceLastResume) < d)
++}
++
++// narratraceResetPauses forgets every pause (tests).
++func narratraceResetPauses() {
++	narratracePauseMu.Lock()
++	defer narratracePauseMu.Unlock()
++	for id, p := range narratracePaused {
++		close(p.wake)
++		delete(narratracePaused, id)
++	}
++	narratraceLastResume = time.Time{}
++}
+diff --git a/internal/models/limiter/narratrace_pause_test.go b/internal/models/limiter/narratrace_pause_test.go
+new file mode 100644
+index 0000000..8a0cd1c
+--- /dev/null
++++ b/internal/models/limiter/narratrace_pause_test.go
+@@ -0,0 +1,129 @@
++package limiter
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/Tencent/WeKnora/internal/types"
++)
++
++var errNarratraceDown = fmt.Errorf("status 503: %s: no model job running yet", types.ModelUnavailableMarker)
++
++// The model goes down, 20 calls arrive, and only one at a time reaches it until it answers.
++func TestNarratracePauseHoldsCallsWhileTheModelIsDown(t *testing.T) {
++	narratraceResetPauses()
++	t.Cleanup(narratraceResetPauses)
++	gap := narratraceProbeGap
++	narratraceProbeGap = 5 * time.Millisecond
++	t.Cleanup(func() { narratraceProbeGap = gap })
++	ctx := types.WithBackgroundTask(context.Background())
++
++	var up atomic.Bool
++	var sent, inFlight, mostInFlight, answered atomic.Int64
++	call := func() error {
++		probe, err := NarratraceEnter(ctx, "m1")
++		if err != nil {
++			return err
++		}
++		sent.Add(1)
++		n := inFlight.Add(1)
++		for {
++			most := mostInFlight.Load()
++			if n <= most || mostInFlight.CompareAndSwap(most, n) {
++				break
++			}
++		}
++		time.Sleep(2 * time.Millisecond)
++		var result error
++		if !up.Load() {
++			result = errNarratraceDown
++		} else {
++			answered.Add(1)
++		}
++		inFlight.Add(-1)
++		NarratraceLeave(ctx, "m1", probe, result)
++		return result
++	}
++
++	// The first call finds the model down and starts the pause.
++	if err := call(); !errors.Is(err, errNarratraceDown) {
++		t.Fatalf("first call: %v", err)
++	}
++	if !NarratracePausedWithin(0) {
++		t.Fatal("the model is not paused after an unavailable answer")
++	}
++	mostInFlight.Store(0)
++	var wg sync.WaitGroup
++	for i := 0; i < 20; i++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			for call() != nil { // a failed probe goes round again, like a re-queued task
++			}
++		}()
++	}
++	time.Sleep(100 * time.Millisecond)
++	if got := mostInFlight.Load(); got != 1 {
++		t.Fatalf("%d calls reached the model at once while it was down, want 1", got)
++	}
++	if answered.Load() != 0 {
++		t.Fatal("a call was answered while the model was down")
++	}
++	up.Store(true)
++	done := make(chan struct{})
++	go func() { wg.Wait(); close(done) }()
++	select {
++	case <-done:
++	case <-time.After(5 * time.Second):
++		t.Fatal("calls still waiting after the model came back")
++	}
++	if answered.Load() != 20 {
++		t.Fatalf("%d calls answered, want 20", answered.Load())
++	}
++	if !NarratracePausedWithin(time.Hour) || NarratracePausedWithin(0) {
++		t.Fatal("want: no longer paused, but paused within the last hour")
++	}
++	// Another model was never held.
++	if probe, err := NarratraceEnter(ctx, "m2"); probe || err != nil {
++		t.Fatalf("other model: probe %v, err %v", probe, err)
++	}
++}
++
++// A call still waiting when its task's time runs out reports "model unavailable", so the
++// task is queued again without using a retry; a person's chat is never held.
++func TestNarratracePauseWaiterTimesOutAsUnavailable(t *testing.T) {
++	narratraceResetPauses()
++	t.Cleanup(narratraceResetPauses)
++	ctx := types.WithBackgroundTask(context.Background())
++	NarratraceLeave(ctx, "m1", false, errNarratraceDown)
++	if probe, err := NarratraceEnter(ctx, "m1"); !probe || err != nil {
++		t.Fatalf("first call after the pause began: probe %v, err %v; want the probe", probe, err)
++	}
++	short, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
++	defer cancel()
++	_, err := NarratraceEnter(short, "m1")
++	if !types.IsModelUnavailable(err) || !types.KeepsRetryBudget(err) {
++		t.Fatalf("waiter that ran out of time: %v, want model unavailable", err)
++	}
++	if probe, err := NarratraceEnter(context.Background(), "m1"); probe || err != nil {
++		t.Fatalf("interactive call: probe %v, err %v; want straight through", probe, err)
++	}
++	// A slow healthy call that hits its own time limit does not start a pause.
++	narratraceResetPauses()
++	NarratraceLeave(ctx, "m1", false, context.DeadlineExceeded)
++	if NarratracePausedWithin(0) {
++		t.Fatal("a time limit alone paused the model")
++	}
++	// An error only a working model gives ends the pause.
++	NarratraceLeave(ctx, "m1", false, errNarratraceDown)
++	probe, _ := NarratraceEnter(ctx, "m1")
++	NarratraceLeave(ctx, "m1", probe, errors.New("status 400: prompt too long"))
++	if NarratracePausedWithin(0) {
++		t.Fatal("still paused after the model answered with an error of its own")
++	}
++}
+diff --git a/internal/router/narratrace_handover.go b/internal/router/narratrace_handover.go
+new file mode 100644
+index 0000000..575673a
+--- /dev/null
++++ b/internal/router/narratrace_handover.go
+@@ -0,0 +1,88 @@
++package router
++
++// NarraTrace change to WeKnora v0.9.0 (19 Dec 2026): a task's last try is never spent on
++// "the model was unavailable".
++//
++// Problem: narratrace_task.go keeps a task's retry count where it was when the model is
++// unavailable, but a task already on its last try (its earlier tries used by real failures)
++// has no retry left to keep: asynq archives it whatever the error. The 12 Dec fix covered
++// summaries only. Why it matters: a knowledge-graph chunk or a wiki trigger on its last try
++// when the model job is being replaced (every 8 to 24 hours) is dropped, and the pipeline
++// then runs the whole review again. Fix: such a try hands the work to a new, identical task
++// a minute later and ends without error. The handlers leave the document's "finalizing" slot
++// alone for these errors (finalizeSubtaskDetached), so the new task releases it.
++
++import (
++	"context"
++	"sync"
++	"time"
++
++	"github.com/Tencent/WeKnora/internal/logger"
++	"github.com/Tencent/WeKnora/internal/types"
++	"github.com/Tencent/WeKnora/internal/types/interfaces"
++	"github.com/hibiken/asynq"
++)
++
++// narratraceHandoverDelay spaces the new task from the try that handed over.
++const narratraceHandoverDelay = modelUnavailableRetryDelay
++
++// narratraceHandoverTimeout is the new task's time limit when the old one's can't be read.
++const narratraceHandoverTimeout = 30 * time.Minute
++
++var (
++	narratraceClientOnce sync.Once
++	narratraceClient     interfaces.TaskEnqueuer
++)
++
++// narratraceTaskClient is the queue client the handover enqueues with, made on first use.
++func narratraceTaskClient() interfaces.TaskEnqueuer {
++	narratraceClientOnce.Do(func() {
++		client, err := NewAsyncqClient()
++		if err != nil {
++			logger.Warnf(context.Background(), "task handover: no queue client (%v); last tries won't be handed over", err)
++			return
++		}
++		narratraceClient = client
++	})
++	return narratraceClient
++}
++
++// narratraceHandOverMiddleware hands a task over when its last try failed for a reason that
++// keeps the retry budget (types.KeepsRetryBudget).
++func narratraceHandOverMiddleware(client func() interfaces.TaskEnqueuer) asynq.MiddlewareFunc {
++	return func(next asynq.Handler) asynq.Handler {
++		return asynq.HandlerFunc(func(ctx context.Context, t *asynq.Task) error {
++			started := time.Now()
++			err := next.ProcessTask(ctx, t)
++			if err == nil || !types.KeepsRetryBudget(err) {
++				return err
++			}
++			retried, okRetried := asynq.GetRetryCount(ctx)
++			maxRetry, okMax := asynq.GetMaxRetry(ctx)
++			if !okRetried || !okMax || retried < maxRetry {
++				return err // asynq retries it, without counting (isTaskFailure)
++			}
++			queue, okQueue := asynq.GetQueueName(ctx)
++			enqueuer := client()
++			if !okQueue || enqueuer == nil {
++				return err
++			}
++			timeout := narratraceHandoverTimeout
++			if deadline, ok := ctx.Deadline(); ok {
++				if limit := deadline.Sub(started).Round(time.Minute); limit >= time.Minute {
++					timeout = limit
++				}
++			}
++			again := asynq.NewTask(t.Type(), t.Payload())
++			if _, enqueueErr := enqueuer.Enqueue(again, asynq.Queue(queue), asynq.MaxRetry(maxRetry),
++				asynq.Timeout(timeout), asynq.ProcessIn(narratraceHandoverDelay)); enqueueErr != nil {
++				logger.Warnf(ctx, "task handover: couldn't hand %s over to a new task: %v (its error: %v)",
++					t.Type(), enqueueErr, err)
++				return err
++			}
++			logger.Infof(ctx, "task handover: %s had no retry left when it failed for a passing reason (%v); handed over to a new task",
++				t.Type(), err)
++			return nil
++		})
++	}
++}
+diff --git a/internal/router/narratrace_handover_test.go b/internal/router/narratrace_handover_test.go
+new file mode 100644
+index 0000000..b361cb8
+--- /dev/null
++++ b/internal/router/narratrace_handover_test.go
+@@ -0,0 +1,107 @@
++package router
++
++import (
++	"context"
++	"errors"
++	"testing"
++	"time"
++
++	"github.com/Tencent/WeKnora/internal/types/interfaces"
++	"github.com/alicebob/miniredis/v2"
++	"github.com/hibiken/asynq"
++	"github.com/stretchr/testify/require"
++)
++
++// runOnce runs one task through a real asynq server with the handover middleware and
++// returns the server's inspector once the queues have settled.
++func runHandover(t *testing.T, maxRetry int, handlerErr error) (*asynq.Inspector, *int) {
++	t.Helper()
++	mr := miniredis.RunT(t)
++	opt := asynq.RedisClientOpt{Addr: mr.Addr()}
++	client := asynq.NewClient(opt)
++	t.Cleanup(func() { _ = client.Close() })
++
++	calls := 0
++	mux := asynq.NewServeMux()
++	mux.Use(narratraceHandOverMiddleware(func() interfaces.TaskEnqueuer { return client }))
++	mux.HandleFunc("chunk:extract", func(context.Context, *asynq.Task) error {
++		calls++
++		return handlerErr
++	})
++	server := asynq.NewServer(opt, asynq.Config{
++		Concurrency: 1,
++		Queues:      map[string]int{"graph": 1},
++		IsFailure:   isTaskFailure,
++		RetryDelayFunc: func(int, error, *asynq.Task) time.Duration {
++			return time.Hour
++		},
++		LogLevel: asynq.FatalLevel,
++	})
++	require.NoError(t, server.Start(mux))
++	t.Cleanup(server.Shutdown)
++
++	_, err := client.Enqueue(asynq.NewTask("chunk:extract", []byte(`{"knowledge_id":"k1"}`)),
++		asynq.Queue("graph"), asynq.MaxRetry(maxRetry), asynq.Timeout(30*time.Minute))
++	require.NoError(t, err)
++	inspector := asynq.NewInspector(opt)
++	t.Cleanup(func() { _ = inspector.Close() })
++	require.Eventually(t, func() bool { return calls >= 1 }, 5*time.Second, 20*time.Millisecond)
++	require.Eventually(t, func() bool {
++		active, err := inspector.ListActiveTasks("graph")
++		pending, err2 := inspector.ListPendingTasks("graph")
++		return err == nil && err2 == nil && len(active) == 0 && len(pending) == 0
++	}, 5*time.Second, 20*time.Millisecond)
++	return inspector, &calls
++}
++
++func modelAway() error {
++	return errors.New(`create chat completion: API request failed with status 503: narratrace_model_unavailable`)
++}
++
++// A task with no retry left that fails because the model is away is replaced by a new task
++// with the same payload and limits, not archived.
++func TestHandoverOnLastTryWhenModelUnavailable(t *testing.T) {
++	inspector, _ := runHandover(t, 0, modelAway())
++	archived, err := inspector.ListArchivedTasks("graph")
++	require.NoError(t, err)
++	require.Empty(t, archived)
++	scheduled, err := inspector.ListScheduledTasks("graph")
++	require.NoError(t, err)
++	require.Len(t, scheduled, 1)
++	require.Equal(t, "chunk:extract", scheduled[0].Type)
++	require.JSONEq(t, `{"knowledge_id":"k1"}`, string(scheduled[0].Payload))
++	require.Equal(t, 0, scheduled[0].MaxRetry)
++	require.Equal(t, 30*time.Minute, scheduled[0].Timeout)
++}
++
++// With a retry left asynq itself retries, without counting it.
++func TestNoHandoverWhileRetriesRemain(t *testing.T) {
++	inspector, _ := runHandover(t, 3, modelAway())
++	scheduled, err := inspector.ListScheduledTasks("graph")
++	require.NoError(t, err)
++	require.Empty(t, scheduled)
++	retry, err := inspector.ListRetryTasks("graph")
++	require.NoError(t, err)
++	require.Len(t, retry, 1)
++	require.Equal(t, 0, retry[0].Retried)
++}
++
++// A graph-database deadlock keeps the retry count too.
++func TestGraphDeadlockKeepsRetryCount(t *testing.T) {
++	inspector, _ := runHandover(t, 3, errors.New("Neo4jError: Neo.TransientError.Transaction.DeadlockDetected"))
++	retry, err := inspector.ListRetryTasks("graph")
++	require.NoError(t, err)
++	require.Len(t, retry, 1)
++	require.Equal(t, 0, retry[0].Retried)
++}
++
++// A real failure on the last try is still archived.
++func TestRealFailureOnLastTryIsArchived(t *testing.T) {
++	inspector, _ := runHandover(t, 0, errors.New("failed to parse JSON content: garbage"))
++	archived, err := inspector.ListArchivedTasks("graph")
++	require.NoError(t, err)
++	require.Len(t, archived, 1)
++	scheduled, err := inspector.ListScheduledTasks("graph")
++	require.NoError(t, err)
++	require.Empty(t, scheduled)
++}
 diff --git a/internal/router/narratrace_task.go b/internal/router/narratrace_task.go
 new file mode 100644
-index 0000000..4e5adc2
+index 0000000..15a5af0
 --- /dev/null
 +++ b/internal/router/narratrace_task.go
-@@ -0,0 +1,27 @@
+@@ -0,0 +1,36 @@
 +package router
 +
 +// NarraTrace change to WeKnora v0.9.0 (4 Dec 2026): a task that failed only because the model
@@ -675,6 +2320,7 @@ index 0000000..4e5adc2
 +// final either. Any other error still counts, so a task that really fails still ends.
 +
 +import (
++	"math/rand"
 +	"time"
 +
 +	"github.com/Tencent/WeKnora/internal/types"
@@ -685,16 +2331,24 @@ index 0000000..4e5adc2
 +// this is added to that wait.
 +const modelUnavailableRetryDelay = 60 * time.Second
 +
-+// isTaskFailure is asynq.Config.IsFailure: false for "the model was unavailable".
++// isTaskFailure is asynq.Config.IsFailure: false for "the model was unavailable", and
++// (19 Dec 2026, types.KeepsRetryBudget) for a write the graph database briefly refused and for
++// a task its worker lost hold of. None of them says the work is wrong.
 +func isTaskFailure(err error) bool {
-+	return !types.IsModelUnavailable(err)
++	return !types.KeepsRetryBudget(err)
++}
++
++// graphStoreRetryDelay spaces the retry of a task the graph database refused for a moment
++// (two chunks of one review written at once). Spread out, so the same chunks don't meet again.
++func graphStoreRetryDelay() time.Duration {
++	return 5*time.Second + time.Duration(rand.Int63n(int64(25*time.Second)))
 +}
 diff --git a/internal/router/narratrace_task_test.go b/internal/router/narratrace_task_test.go
 new file mode 100644
-index 0000000..ced6160
+index 0000000..4e14aa3
 --- /dev/null
 +++ b/internal/router/narratrace_task_test.go
-@@ -0,0 +1,68 @@
+@@ -0,0 +1,91 @@
 +package router
 +
 +import (
@@ -763,21 +2417,60 @@ index 0000000..ced6160
 +		}
 +	}
 +}
++
++// NarraTrace (16 Dec 2026): running out of time waiting for the model never uses a try; the
++// deadline errors seen in the DHRC-100 build's wiki steps are recognised through their wraps.
++func TestRunningOutOfTimeIsNotATaskFailure(t *testing.T) {
++	ctx, cancel := context.WithTimeout(context.Background(), time.Nanosecond)
++	defer cancel()
++	<-ctx.Done()
++	for _, err := range []error{
++		ctx.Err(),
++		fmt.Errorf("combined extraction failed: %w", context.DeadlineExceeded),
++		errors.New("generate summary: context deadline exceeded"),
++	} {
++		if isTaskFailure(err) {
++			t.Errorf("%q counted as a failure", err)
++		}
++		if got := asynqRetryDelayFunc(0, err, nil); got != modelUnavailableRetryDelay {
++			t.Errorf("retry delay %v for %q, want %v", got, err, modelUnavailableRetryDelay)
++		}
++	}
++	if !isTaskFailure(context.Canceled) {
++		t.Error("a cancelled task (e.g. its knowledge was deleted) isn't counted")
++	}
++}
+diff --git a/internal/router/routes_knowledge.go b/internal/router/routes_knowledge.go
+index b750bdd..02cfbdf 100644
+--- a/internal/router/routes_knowledge.go
++++ b/internal/router/routes_knowledge.go
+@@ -136,6 +136,8 @@ func RegisterKnowledgeRoutes(r *gin.RouterGroup, handler *handler.KnowledgeHandl
+ 		k.POST("/:id/regenerate-summary", g.OwnedKnowledgeKBOrAdmin(), g.KBAccessWriteFromKnowledgeIDParam("id"), handler.RegenerateKnowledgeSummary)
+ 		k.PUT("/manual/:id", g.OwnedKnowledgeKBOrAdmin(), g.KBAccessWriteFromKnowledgeIDParam("id"), handler.UpdateManualKnowledge)
+ 		k.POST("/:id/reparse", g.OwnedKnowledgeKBOrAdmin(), g.KBAccessWriteFromKnowledgeIDParam("id"), handler.ReparseKnowledge)
++		// NarraTrace: queue again only the document's unfinished calls (handler/narratrace_redo.go).
++		k.POST("/:id/redo-missing", g.OwnedKnowledgeKBOrAdmin(), g.KBAccessWriteFromKnowledgeIDParam("id"), handler.NarratraceRedoMissing)
+ 		k.POST("/:id/cancel-parse", g.OwnedKnowledgeKBOrAdmin(), g.KBAccessWriteFromKnowledgeIDParam("id"), handler.CancelKnowledgeParse)
+ 		// Downloading exposes the original source file, so it has a stricter
+ 		// boundary than viewing parsed content or previewing it: tenant Viewers
 diff --git a/internal/router/task.go b/internal/router/task.go
-index b2fdffb..1eb7299 100644
+index b2fdffb..3f21de4 100644
 --- a/internal/router/task.go
 +++ b/internal/router/task.go
-@@ -120,6 +120,9 @@ const wikiIngestRetryDelay = 15 * time.Second
+@@ -120,6 +120,12 @@ const wikiIngestRetryDelay = 15 * time.Second
  // progress for 7–10 minutes while the orphan lock expires AND the retry
  // schedule catches up.
  func asynqRetryDelayFunc(n int, e error, t *asynq.Task) time.Duration {
 +	if types.IsModelUnavailable(e) {
 +		return modelUnavailableRetryDelay // NarraTrace: see narratrace_task.go
 +	}
++	if types.KeepsRetryBudget(e) {
++		return graphStoreRetryDelay() // NarraTrace: see narratrace_task.go
++	}
  	if errors.Is(e, service.ErrWikiIngestConcurrent) {
  		return wikiIngestRetryDelay
  	}
-@@ -142,6 +145,7 @@ func newAsynqServer(concurrency int, queues map[string]int) *asynq.Server {
+@@ -142,6 +148,7 @@ func newAsynqServer(concurrency int, queues map[string]int) *asynq.Server {
  			Concurrency:    concurrency,
  			Queues:         queues,
  			RetryDelayFunc: asynqRetryDelayFunc,
@@ -785,12 +2478,22 @@ index b2fdffb..1eb7299 100644
  		},
  	)
  }
+@@ -247,6 +254,9 @@ func RunAsynqServer(params AsynqTaskParams) *asynq.ServeMux {
+ 	knowledgeFailer := newDeadLetterKnowledgeFailer(params.KnowledgeService, params.SpanTracker)
+ 	mux.Use(asynqdl.MiddlewareWithCallback(params.DeadLetterRepo, knowledgeFailer))
+ 	mux.Use(asynqdl.RecoverMiddleware())
++	// NarraTrace (narratrace_handover.go): inside the two above, so a handed-over task is
++	// neither recorded as given up nor fails its document.
++	mux.Use(narratraceHandOverMiddleware(narratraceTaskClient))
+ 
+ 	// Mark every asynq worker execution as a background task so the chat
+ 	// concurrency governor throttles ingestion/enrichment LLM traffic while
 diff --git a/internal/types/narratrace_model_unavailable.go b/internal/types/narratrace_model_unavailable.go
 new file mode 100644
-index 0000000..bf939f5
+index 0000000..9559c33
 --- /dev/null
 +++ b/internal/types/narratrace_model_unavailable.go
-@@ -0,0 +1,59 @@
+@@ -0,0 +1,78 @@
 +package types
 +
 +// NarraTrace change to WeKnora v0.9.0 (4 Dec 2026): work waiting for the model is never
@@ -809,6 +2512,7 @@ index 0000000..bf939f5
 +// malformed request, a prompt too long) keep WeKnora's normal limits.
 +
 +import (
++	"context"
 +	"errors"
 +	"strings"
 +)
@@ -831,7 +2535,25 @@ index 0000000..bf939f5
 +		return true
 +	}
 +	text := err.Error()
-+	return strings.Contains(text, ModelUnavailableMarker) || isGatewayUnreachable(text)
++	return strings.Contains(text, ModelUnavailableMarker) || isGatewayUnreachable(text) ||
++		isWaitedOut(err, text)
++}
++
++// isWaitedOut reports work that ran out of time waiting for the model (16 Dec 2026).
++// Problem: in the DHRC-100 build of 14-16 Dec, WeKnora dropped the wiki step of 93 of 100
++// reviews (task_dead_letters "exceeded wikiMaxFailRetries=5") and still counted them done,
++// so 54 reviews had no summary page and the build reran them from scratch. Why: every
++// failure was "context deadline exceeded" ("combined extraction failed", "generate
++// summary"): a wiki batch may run 60 minutes, and its calls queued at the gateway behind
++// thousands of knowledge-graph calls for the one model, so the batch's time ran out before
++// they were answered, and each time out used one of the 5 tries. Running out of time says
++// the model was busy or away, not that the work is wrong. Fix (Rowan: "abolish these time
++// based limits"): a deadline counts as the model being unavailable, so the work goes back
++// in the queue with its tries untouched, however long the model takes, and asynq tasks
++// (knowledge graph, summaries) that hit their time limit are retried the same way. The time
++// limits themselves stay, so a waiting task never holds a worker slot for days.
++func isWaitedOut(err error, text string) bool {
++	return errors.Is(err, context.DeadlineExceeded) || strings.Contains(text, context.DeadlineExceeded.Error())
 +}
 +
 +// GatewayHost is the LLM gateway's address inside the server (compose.yaml, f/dhr/weknora.py).
@@ -849,4 +2571,106 @@ index 0000000..bf939f5
 +		return false
 +	}
 +	return strings.Contains(text, "send request: ") || strings.Contains(text, "read response: ")
++}
+diff --git a/internal/types/narratrace_no_budget.go b/internal/types/narratrace_no_budget.go
+new file mode 100644
+index 0000000..ce6850c
+--- /dev/null
++++ b/internal/types/narratrace_no_budget.go
+@@ -0,0 +1,59 @@
++package types
++
++// NarraTrace change to WeKnora v0.9.0 (19 Dec 2026): failures that say nothing about the work
++// itself never use up a task's retries.
++//
++// Problem: in the DHRC-100 build of 14-19 Dec, reviews were run again from scratch (and the
++// build failed after three rounds) for knowledge-graph chunks WeKnora had given up on. Two of
++// the causes were not the model's doing at all: the graph database refusing a write because
++// two chunks of the same review were being written at once ("Neo.TransientError...
++// DeadlockDetected", 2 chunks given up, hundreds retried), and a worker losing its hold on a
++// task ("asynq: task lease expired"). Each used one of a chunk's 4 tries. Why it matters: a
++// review with one chunk given up is run again whole (hundreds of model calls), which can fail
++// somewhere new, so the build never settles. Fix: like "model unavailable"
++// (narratrace_model_unavailable.go), these are tried again a little later without counting.
++
++import (
++	"errors"
++	"strings"
++)
++
++// leaseExpiredText is asynq.ErrLeaseExpired's message (asynq is not imported here).
++const leaseExpiredText = "asynq: task lease expired"
++
++// IsTransientGraphStoreError reports a write the graph database (Neo4j) refused for a reason
++// it says is temporary: a deadlock between two writers, or the database briefly away.
++func IsTransientGraphStoreError(err error) bool {
++	if err == nil {
++		return false
++	}
++	text := err.Error()
++	return strings.Contains(text, "Neo.TransientError") || strings.Contains(text, "DeadlockDetected")
++}
++
++// IsLeaseExpired reports asynq taking a task back because its worker stopped renewing it.
++func IsLeaseExpired(err error) bool {
++	return err != nil && strings.Contains(err.Error(), leaseExpiredText)
++}
++
++// KeepsRetryBudget reports a failure that must not count against a task's retries: the model
++// was unavailable (or the work ran out of time waiting for it), the graph database was
++// briefly unable to take the write, or the worker lost the task.
++func KeepsRetryBudget(err error) bool {
++	return IsModelUnavailable(err) || IsTransientGraphStoreError(err) || IsLeaseExpired(err)
++}
++
++// IsModelDown reports an error that proves the model could not be reached: the gateway's
++// "model unavailable" answer or a call that never reached the gateway. Unlike
++// IsModelUnavailable it leaves out a time limit running out, which a long but healthy call
++// can also hit. The pause (models/limiter/narratrace_pause.go) starts on this.
++func IsModelDown(err error) bool {
++	if err == nil {
++		return false
++	}
++	if errors.Is(err, ErrModelUnavailable) {
++		return true
++	}
++	text := err.Error()
++	return strings.Contains(text, ModelUnavailableMarker) || isGatewayUnreachable(text)
++}
+diff --git a/internal/types/narratrace_no_budget_test.go b/internal/types/narratrace_no_budget_test.go
+new file mode 100644
+index 0000000..f131ac3
+--- /dev/null
++++ b/internal/types/narratrace_no_budget_test.go
+@@ -0,0 +1,31 @@
++package types
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"testing"
++)
++
++func TestKeepsRetryBudget(t *testing.T) {
++	deadlock := errors.New("failed to create relationships: Neo4jError: Neo.TransientError.Transaction.DeadlockDetected (ForsetiClient[transactionId=63476] can't acquire ExclusiveLock)")
++	cases := []struct {
++		name string
++		err  error
++		want bool
++	}{
++		{"nil", nil, false},
++		{"graph deadlock", deadlock, true},
++		{"wrapped graph deadlock", fmt.Errorf("add graph: %w", deadlock), true},
++		{"lease expired", errors.New("asynq: task lease expired"), true},
++		{"model unavailable", errors.New(`status 503: {"error":{"message":"The model is unavailable (narratrace_model_unavailable)"}}`), true},
++		{"ran out of time", fmt.Errorf("generate summary: %w", context.DeadlineExceeded), true},
++		{"bad JSON from the model", errors.New("failed to parse JSON content: invalid character ',' after top-level value"), false},
++		{"a real graph error", errors.New("Neo4jError: Neo.ClientError.Statement.SyntaxError"), false},
++	}
++	for _, c := range cases {
++		if got := KeepsRetryBudget(c.err); got != c.want {
++			t.Errorf("%s: KeepsRetryBudget = %v, want %v", c.name, got, c.want)
++		}
++	}
 +}

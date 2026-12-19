@@ -111,7 +111,11 @@ def describe(key: str) -> dict:
 class Settings:
     default_model: str = "qwen-27b-bf16-graphs"  # what calls naming no model (or "default") get
     idle_minutes: int = 30  # the job stops after this long with nothing to do
-    hours: int = 8  # the job's SLURM time limit
+    # The job's SLURM time limit. 24 h, not 8 (16 Dec 2026): each time a job reached its limit
+    # the next one had to queue again, and with the team's low fair share that wait was 20 h
+    # (15 Dec). The job still stops after idle_minutes with nothing to do, so a longer limit
+    # costs no GPU time. 24 h is the most llm_serve.sbatch asks for.
+    hours: int = 24
     job_poll_seconds: float = 0.5  # how often the job looks in its inbox
     batch_seconds: float = 0.1  # calls this close together are sent as one request
     max_batch: int = 256

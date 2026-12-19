@@ -101,7 +101,7 @@ def stall_note(stall: dict, gateway_line: str) -> str:
     return (
         f"WARNING: no model answers for {stall['hours']:g} h while WeKnora keeps asking"
         f" ({gateway_line}). The Blythe job is probably stuck in SLURM's queue: check it with"
-        " squeue on Blythe. The checks stop after 7 days; f/dhr/O2/repair carries on after that."
+        " squeue on Blythe. The checks stop after 60 days; f/dhr/O2/repair carries on after that."
     )
 
 
@@ -109,7 +109,7 @@ def main(
     instance_id: str,
     quiet_before: int = 0,
     quiet_needed: int = 2,
-    max_reruns: int = 3,
+    max_reruns: int = 6,
     stall_hours: float = 6,
 ):
     wk = WeKnora()
@@ -176,8 +176,11 @@ def main(
                     " WHERE instance_id = %s",
                     (instance_id,),
                 ).fetchone()
-                # A little overlap: calls already copied are skipped (save_calls).
-                since = float(last_saved) - 600 if last_saved is not None else None
+                # Overlap: calls already copied are skipped (save_calls). Two hours (19 Dec
+                # 2026; was 10 minutes): "at" is when a call began and the gateway records it
+                # when it ends, up to an hour later, so about 1 call in 170 of the 14 Dec
+                # DHRC-100 build began before the overlap and was never copied.
+                since = float(last_saved) - 7200 if last_saved is not None else None
                 fetched = llm_calls(build=instance_id, since=since)
                 new = save_calls(conn, instance_id, fetched)
                 summary = calls_summary(conn, instance_id)

@@ -57,13 +57,70 @@ problem, why it matters and the fix.
    the DHRC-100 build). Such an attempt now hands the summary to a fresh task a minute later,
    leaving the review's "finalizing" count to that task, so the review is counted done once,
    when its summary is (`wiki_narratrace.go` section 4, `knowledge_process.go`).
+8. **Running out of time is never a failure** (16 Dec 2026). In the DHRC-100 build of 14-16
+   Dec, WeKnora dropped the wiki step of 93 of 100 reviews after 5 tries, every one failing
+   with "context deadline exceeded": a wiki batch may run 60 minutes, and its calls waited at
+   the gateway behind thousands of knowledge-graph calls. Rowan: "abolish these time based
+   limits". A deadline now counts as the model being unavailable (item 5), so the work goes
+   back in the queue with its tries untouched, however long the model takes. The time limits
+   themselves stay, so a waiting task never holds one of WeKnora's worker slots for days.
+   A dropped wiki step is now also saved with its time (it was year 1, which hid it from
+   `f/dhr/O2/completeness.py`). (`types/narratrace_model_unavailable.go`, `wiki_ingest.go`)
+9. **A review waiting on work nobody holds is finished, not failed** (19 Dec 2026). The 14 Dec
+   DHRC-100 build failed on 19 Dec with 93 of 100 reviews complete. Four of the other seven
+   sat "finalizing" with 1 to 3 follow-up tasks still counted, the model idle and nothing
+   queued, until WeKnora's housekeeping failed them after 2 h 10 min. Housekeeping now queues
+   such a review's unfinished summary and knowledge-graph tasks again (from WeKnora's own
+   record of each task) and, when there are none, marks the review completed. A review whose
+   wiki step is still waiting is never failed for waiting (the limit was 48 hours)
+   (`knowledge_housekeeping_narratrace.go`).
+10. **A knowledge-graph answer that can't be read is asked for again** (19 Dec 2026). Ten
+   chunks of that build were dropped because the model's answer was not one valid JSON value
+   (objects one after another instead of in a list, or cut off). Every retry got the same
+   answer back, as the gateway keeps answers for three hours, so all four tries failed
+   alike. Now complete objects outside a list are read as the list (only when the answer
+   holds nothing else, so nothing is left out), and any other unreadable answer, or one in
+   prose, is asked for again up to 4 times within the task, each ask worded differently so
+   the cache can't repeat the answer, with twice the room if it was cut off
+   (`chat_pipeline/narratrace_lenient_json.go`).
+11. **A graph-database deadlock is waited out** (19 Dec 2026). Neo4j refuses one of two
+   writes that lock the same entities ("DeadlockDetected") and asks for it to be tried again;
+   WeKnora counted each as a failed try (18 on one review), and two chunks ran out. The write
+   is now tried again in place, and one that still fails goes back in the queue without
+   using a try (`wiki_narratrace.go` section 6, `types/narratrace_no_budget.go`).
+12. **A task's last try is never spent on a passing fault** (19 Dec 2026). A task already on
+   its last try has no retry left to keep, so "model unavailable", a deadline or a deadlock
+   then dropped it. Item 7 covered summaries only. Any task now hands such a try over to a
+   new, identical task a minute later (`router/narratrace_handover.go`). A worker that loses
+   its hold on a task ("lease expired") no longer uses a try either.
+13. **A wiki batch may run 12 hours** (19 Dec 2026; was 60 minutes). With item 8 a batch that
+   ran out of time went back in the queue, but started its calls again from the first: on 18
+   Dec the wiki step of some reviews was redone 5 to 7 times. Twelve hours lets a batch
+   finish behind any backlog of knowledge-graph calls (`wiki_narratrace.go` section 5).
+
+14. **Only the missed calls are repeated** (19 Dec 2026). Rowan: "why can't I just repeat
+   the calls that are malformed/missed?" WeKnora's only way to redo anything was "reparse",
+   the whole review. `POST /api/v1/knowledge/{id}/redo-missing` queues again just the
+   summary and knowledge-graph chunk calls of a finished review that did not finish, and
+   the review is completed again when they are. `f/dhr/O2/completeness.py` uses it
+   (`knowledge_housekeeping_narratrace.go`, `handler/narratrace_redo.go`).
+
+15. **Background work pauses while the model is down** (19 Dec 2026). Rowan: "there needs to
+   be something in weknora like a pause function that stops the application from running
+   anything while the LLM is down". WeKnora used to keep sending every call, be told "model
+   unavailable" 90 seconds later, and come round again a minute after, for as long as the
+   model was away (354,000 failed calls on 9-12 Dec). Now the first "model unavailable"
+   answer pauses that model: its background calls wait inside WeKnora without being sent,
+   except one at a time as a probe, which also keeps the gateway asking Blythe for a GPU.
+   The first probe that is answered ends the pause. Housekeeping fails nothing while a
+   model is paused or for 3 hours after. The log says `[ModelPause]` when a pause starts
+   and ends (`models/limiter/narratrace_pause.go`, `models/chat/concurrency_wrapper.go`).
 
 ## Checks
 
 The "WeKnora patch" workflow (`.github/workflows/weknora.yml`) applies the patch to a clean
-v0.9.0, builds the program and runs the wiki tests, on every pull request. The patch was
-written without a Go 1.26 toolchain to hand, so that job is its first compile: merge only
-once it passes.
+v0.9.0, builds the program and runs the wiki, task-retry and knowledge-graph answer tests,
+on every pull request. Merge only once it passes: the server builds the same code.
 
 ## Changing the patch
 
