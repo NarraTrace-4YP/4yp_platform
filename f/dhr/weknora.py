@@ -569,6 +569,21 @@ class WeKnora:
                 return found
             page += 1
 
+    def wiki_page(self, kb_id: str, slug: str) -> dict:
+        """One wiki page, in full."""
+        return _data(self.request("GET", f"/knowledgebase/{kb_id}/wiki/pages/{slug}"))
+
+    def update_wiki_page(self, kb_id: str, slug: str, content: str, version: int | None) -> dict:
+        """Replaces a page's text. WeKnora re-reads its links and updates the pages it links
+        to. version: the page's version as read; if it has changed since, WeKnora refuses
+        (409) rather than overwrite the newer edit."""
+        body: dict = {"content": content}
+        if version:
+            body["version"] = version
+        return _data(
+            self.request("PUT", f"/knowledgebase/{kb_id}/wiki/pages/{slug}", json=body, retries=1)
+        )
+
     # Folders (f/dhr/O2/folders.py keeps their names in English). WeKnora updates the paths
     # of the pages inside a folder when it's renamed or moved, and of a page when it's moved.
 

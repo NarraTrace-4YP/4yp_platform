@@ -82,6 +82,26 @@ value:
               value: 1800
         max_duration_secs: 5184000
         skip_failures: false
+    - id: link_wiki
+      summary: Final link pass - every page linked to and from the rest of the wiki
+        (page names first, then the build's model for any page still unlinked)
+      value:
+        type: script
+        input_transforms:
+          instance_id:
+            type: javascript
+            expr: flow_input.instance_id
+          use_model:
+            type: static
+            value: true
+          workers:
+            type: static
+            value: 8
+        path: f/dhr/O2/link_wiki/link_wiki
+      continue_on_error: true
+      timeout:
+        type: static
+        value: 7200
     - id: to_neo4j
       summary: Copy the repaired wiki and its knowledge graph into the analysis graph
         again; a failure here leaves the build as it is
